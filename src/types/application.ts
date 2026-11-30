@@ -33,16 +33,20 @@ export type NoteEntry = {
 export type StageHistoryEntry = {
   id: string
   stage: string
+  stageId: string
   recordedAt: string
 }
 
 export type Application = {
-  id: number
+  id: string
   company: string
   role: string
   stage: string
+  stageId: string
   location: string
   date?: string
+  jobPostingUrl?: string
+  description?: string
   deadline?: string
   deadlineAt?: string
   notes: number
@@ -51,9 +55,24 @@ export type Application = {
   salary?: string
   type?: string
   createdAt?: string
+  updatedAt?: string
   noteEntries?: NoteEntry[]
   stageHistory?: StageHistoryEntry[]
 }
 
+export type ApplicationInput = {
+  company: string
+  role: string
+  stage: string
+  location: string
+  date?: string
+  jobPostingUrl?: string
+  description?: string
+  type?: string
+  salary?: string
+}
+
+export type ApplicationUpdate = Omit<ApplicationInput, 'stage'>
+
 export type Page = 'board' | 'archive' | 'settings'
-export type Modal = 'add' | 'details' | 'event' | 'quick' | null
+export type Modal = 'add' | 'edit' | 'details' | 'event' | 'quick' | null

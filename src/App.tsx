@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './components/Icon'
-import { stages } from './data/prototype'
+import { getStageIndex, getStageId, stages } from './data/prototype'
 import { commonTimeZones } from './data/timezones'
 import { useDismissibleMenu } from './hooks/useDismissibleMenu'
 import { useSingleColumnBoard } from './hooks/useSingleColumnBoard'
 import { useAuth } from './hooks/useAuth'
-import type { Application, Modal, Page, StageHistoryEntry } from './types/application'
+import { useApplications } from './hooks/useApplications'
+import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } from './types/application'
 import type { User } from 'firebase/auth'
 import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
-import { getInitialApplications, getNotes, getStageHistory, getUserStorageKey, hydrateApplication } from './utils/applications'
+import { getNotes, getStageHistory, getUserStorageKey } from './utils/applications'
+import { getApplicationErrorMessage } from './services/applicationService'
 
 function Logo() {
   return <div className="brand-mark"><span /><span /><span /></div>
@@ -25,17 +27,29 @@ function App() {
 
 function AuthenticatedApp({ user }: { user: User }) {
   const { error: authError, signOut } = useAuth()
+  const applicationStore = useApplications(user.uid)
+  const {
+    applications,
+    isLoading: isApplicationsLoading,
+    error: applicationsError,
+    create: createApplication,
+    update: updateApplication,
+    updateStage: updateApplicationStage,
+    retry: retryApplications,
+  } = applicationStore
   const [page, setPage] = useState<Page>('board')
-  const [applications, setApplications] = useState<Application[]>(() => getInitialApplications(user.uid))
   const [archived, setArchived] = useState<Application[]>([])
+  const [temporaryNotes, setTemporaryNotes] = useState<Record<string, Pick<Application, 'notes' | 'noteEntries'>>>({})
+  const stageWrites = useRef(new Set<string>())
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
   const [filterStage, setFilterStage] = useState('All stages')
   const [modal, setModal] = useState<Modal>(null)
   const [selected, setSelected] = useState<Application | null>(null)
   const [detailTab, setDetailTab] = useState('Overview')
-  const [dragged, setDragged] = useState<number | null>(null)
+  const [dragged, setDragged] = useState<string | null>(null)
   const [toast, setToast] = useState('')
+  const [toastIsError, setToastIsError] = useState(false)
   const toastTimer = useRef<number | null>(null)
   const [undoApplication, setUndoApplication] = useState<Application | null>(null)
   const [backwardMove, setBackwardMove] = useState<{ app: Application; destination: string; nextHistory: StageHistoryEntry[]; removed: StageHistoryEntry[] } | null>(null)
@@ -63,14 +77,22 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   })
   const [addStage, setAddStage] = useState('Interested')
-  const [archiveSelection, setArchiveSelection] = useState<number[]>([])
+  const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
 
-  const filtered = useMemo(() => applications.filter((app) => {
+  const visibleApplications = useMemo(
+    () => applications.map((app) => ({ ...app, ...temporaryNotes[app.id] })),
+    [applications, temporaryNotes],
+  )
+  const activeApplications = useMemo(
+    () => visibleApplications.filter((app) => !archived.some((archivedApp) => archivedApp.id === app.id)),
+    [visibleApplications, archived],
+  )
+  const filtered = useMemo(() => activeApplications.filter((app) => {
     const matchesQuery = `${app.company} ${app.role} ${app.location}`.toLowerCase().includes(query.toLowerCase())
     return matchesQuery && (filterStage === 'All stages' || app.stage === filterStage)
-  }), [applications, query, filterStage])
-  const availableStages = useMemo(() => Array.from(new Set([...stages, ...applications.map((app) => app.stage)])), [applications])
+  }), [activeApplications, query, filterStage])
+  const availableStages = useMemo(() => Array.from(new Set([...stages, ...activeApplications.map((app) => app.stage)])), [activeApplications])
 
   useEffect(() => {
     try {
@@ -88,17 +110,10 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }, [user.uid, timeZone])
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(getUserStorageKey(user.uid, 'applications'), JSON.stringify(applications))
-    } catch {
-      // Keep the in-memory prototype functional when browser storage is unavailable.
-    }
-  }, [user.uid, applications])
-
-  const notify = (message: string, undo: Application | null = null) => {
+  const notify = (message: string, undo: Application | null = null, isError = false) => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current)
     setToast(message)
+    setToastIsError(isError)
     setUndoApplication(undo)
     toastTimer.current = window.setTimeout(() => {
       setToast('')
@@ -112,16 +127,35 @@ function AuthenticatedApp({ user }: { user: User }) {
     setModal('details')
   }
 
-  const replaceApplication = (updated: Application) => {
-    setApplications((items) => items.map((item) => item.id === updated.id ? updated : item))
+  const persistStageChange = async (id: string, stage: string, history: StageHistoryEntry[]) => {
+    if (stageWrites.current.has(id)) return false
+    stageWrites.current.add(id)
+    try {
+      await updateApplicationStage(id, stage, history)
+      return true
+    } catch (error) {
+      notify(getApplicationErrorMessage(error), null, true)
+      return false
+    } finally {
+      stageWrites.current.delete(id)
+    }
   }
 
-  const moveApp = (id: number, stage: string) => {
+  const createStageEntry = (stage: string): StageHistoryEntry => ({
+    id: crypto.randomUUID(),
+    stage,
+    stageId: getStageId(stage),
+    recordedAt: new Date().toISOString(),
+  })
+
+  const moveApp = (id: string, stage: string) => {
     const app = applications.find((item) => item.id === id)
     if (!app || app.stage === stage) return
     setDragged(null)
-    const currentIndex = availableStages.indexOf(app.stage)
-    const destinationIndex = availableStages.indexOf(stage)
+    const currentIndex = getStageIndex(app.stageId)
+    const destinationId = getStageId(stage)
+    const destinationIndex = getStageIndex(destinationId)
+    if (currentIndex < 0 || destinationIndex < 0) return
     const history = getStageHistory(app)
 
     if (destinationIndex < currentIndex) {
@@ -130,81 +164,81 @@ function AuthenticatedApp({ user }: { user: User }) {
       if (existingDestination >= 0) {
         nextHistory = history.slice(0, existingDestination + 1)
       } else {
-        const firstLaterStage = history.findIndex((entry) => availableStages.indexOf(entry.stage) > destinationIndex)
+        const firstLaterStage = history.findIndex((entry) => getStageIndex(entry.stageId) > destinationIndex)
         const retained = firstLaterStage >= 0 ? history.slice(0, firstLaterStage) : history
-        nextHistory = [...retained, { id: `stage-${id}-${Date.now()}`, stage, recordedAt: new Date().toISOString() }]
+        nextHistory = [...retained, createStageEntry(stage)]
       }
       const retainedIds = new Set(nextHistory.map((entry) => entry.id))
       setBackwardMove({ app, destination: stage, nextHistory, removed: history.filter((entry) => !retainedIds.has(entry.id)) })
       return
     }
 
-    const updated = {
-      ...app,
-      stage,
-      stageHistory: [...history, { id: `stage-${id}-${Date.now()}`, stage, recordedAt: new Date().toISOString() }],
-    }
-    replaceApplication(updated)
-    notify(`Application moved to ${stage}`, app)
+    void persistStageChange(id, stage, [...history, createStageEntry(stage)]).then((saved) => {
+      if (saved) notify(`Application moved to ${stage}`, app)
+    })
   }
 
-  const confirmBackwardMove = () => {
+  const confirmBackwardMove = async () => {
     if (!backwardMove) return
-    replaceApplication({ ...backwardMove.app, stage: backwardMove.destination, stageHistory: backwardMove.nextHistory })
-    notify(`Application moved back to ${backwardMove.destination}`, backwardMove.app)
-    setBackwardMove(null)
+    const saved = await persistStageChange(backwardMove.app.id, backwardMove.destination, backwardMove.nextHistory)
+    if (saved) {
+      notify(`Application moved back to ${backwardMove.destination}`, backwardMove.app)
+      setBackwardMove(null)
+    }
   }
 
-  const saveNote = (applicationId: number, note: { id?: string; title?: string; body: string }) => {
-    const app = applications.find((item) => item.id === applicationId)
+  const saveNote = (applicationId: string, note: { id?: string; title?: string; body: string }) => {
+    const app = visibleApplications.find((item) => item.id === applicationId)
     if (!app) return
     const now = new Date().toISOString()
     const notes = getNotes(app)
     const nextNotes = note.id
       ? notes.map((item) => item.id === note.id ? { ...item, title: note.title?.trim() || undefined, body: note.body.trim(), editedAt: now } : item)
-      : [{ id: `note-${applicationId}-${Date.now()}`, title: note.title?.trim() || undefined, body: note.body.trim(), createdAt: now }, ...notes]
-    replaceApplication({ ...app, notes: nextNotes.length, noteEntries: nextNotes })
-    notify(note.id ? 'Note updated' : 'Note added')
+      : [{ id: crypto.randomUUID(), title: note.title?.trim() || undefined, body: note.body.trim(), createdAt: now }, ...notes]
+    setTemporaryNotes((items) => ({ ...items, [applicationId]: { notes: nextNotes.length, noteEntries: nextNotes } }))
+    notify(note.id ? 'Note updated for this session only' : 'Note added for this session only')
   }
 
-  const deleteNote = (applicationId: number, noteId: string) => {
-    const app = applications.find((item) => item.id === applicationId)
+  const deleteNote = (applicationId: string, noteId: string) => {
+    const app = visibleApplications.find((item) => item.id === applicationId)
     if (!app) return
     const nextNotes = getNotes(app).filter((note) => note.id !== noteId)
-    replaceApplication({ ...app, notes: nextNotes.length, noteEntries: nextNotes })
-    notify('Note deleted')
+    setTemporaryNotes((items) => ({ ...items, [applicationId]: { notes: nextNotes.length, noteEntries: nextNotes } }))
+    notify('Note removed for this session only')
   }
 
-  const requestStageRemoval = (applicationId: number, entry: StageHistoryEntry) => {
+  const requestStageRemoval = (applicationId: string, entry: StageHistoryEntry) => {
     const app = applications.find((item) => item.id === applicationId)
     if (!app || getStageHistory(app).length <= 1) return
     setStageRemoval({ app, entry })
   }
 
-  const confirmStageRemoval = () => {
+  const confirmStageRemoval = async () => {
     if (!stageRemoval) return
     const history = getStageHistory(stageRemoval.app).filter((entry) => entry.id !== stageRemoval.entry.id)
-    const updated = { ...stageRemoval.app, stage: history.at(-1)!.stage, stageHistory: history }
-    replaceApplication(updated)
-    notify(`${stageRemoval.entry.stage} removed from timeline`, stageRemoval.app)
-    setStageRemoval(null)
+    if (history.length === 0) return
+    const destination = history.at(-1)!.stage
+    const saved = await persistStageChange(stageRemoval.app.id, destination, history)
+    if (saved) {
+      notify(`${stageRemoval.entry.stage} removed from timeline`, stageRemoval.app)
+      setStageRemoval(null)
+    }
   }
 
-  const archiveApp = (id: number) => {
-    const app = applications.find((item) => item.id === id)
+  const archiveApp = (id: string) => {
+    const app = visibleApplications.find((item) => item.id === id)
     if (!app) return
-    setArchived((items) => [{ ...app }, ...items])
-    setApplications((items) => items.filter((item) => item.id !== id))
+    setArchived((items) => items.some((item) => item.id === id) ? items : [{ ...app }, ...items])
     setDragged(null)
     setModal(null)
     notify(`${app.company} archived`)
   }
 
-  const restoreApp = (id: number) => {
+  const restoreApp = (id: string) => {
     const app = archived.find((item) => item.id === id)
     if (!app) return
-    setApplications((items) => [...items, app])
     setArchived((items) => items.filter((item) => item.id !== id))
+    setArchiveSelection((items) => items.filter((item) => item !== id))
     notify(`${app.company} restored to ${app.stage}`)
   }
 
@@ -222,6 +256,25 @@ function AuthenticatedApp({ user }: { user: User }) {
     }, 0)
   }
 
+  const handleCreateApplication = async (input: ApplicationInput) => {
+    await createApplication(input)
+    setModal(null)
+    notify(`${input.company} added to ${input.stage}`)
+  }
+
+  const handleUpdateApplication = async (input: ApplicationInput) => {
+    if (!selected) return
+    await updateApplication(selected.id, input)
+    setModal('details')
+    notify(`${input.company} updated`)
+  }
+
+  const handleQuickAdd = async (input: ApplicationInput) => {
+    await createApplication(input)
+    setModal(null)
+    notify(`${input.company} added to ${input.stage}`)
+  }
+
   return (
     <div className="app-shell">
       {authError && <div className="auth-feedback" role="alert">{authError}</div>}
@@ -234,6 +287,8 @@ function AuthenticatedApp({ user }: { user: User }) {
       {mobileNav && <MobileNav page={page} user={user} onSignOut={() => void signOut()} onClose={() => setMobileNav(false)} onNavigate={(next) => { setPage(next); setMobileNav(false) }} />}
 
       <main className="main">
+        {applicationsError ? <ApplicationsError message={getApplicationErrorMessage(applicationsError, 'load')} onRetry={retryApplications} /> :
+          isApplicationsLoading ? <LoadingScreen /> : <>
         {page === 'board' && (
           <Dashboard
             applications={filtered}
@@ -265,17 +320,17 @@ function AuthenticatedApp({ user }: { user: User }) {
             setSelection={setArchiveSelection}
             onRestore={restoreApp}
             onDelete={(ids) => {
-              if (!window.confirm(`Permanently delete ${ids.length} application${ids.length === 1 ? '' : 's'}? This cannot be undone.`)) return
+              if (!window.confirm(`Return ${ids.length} application${ids.length === 1 ? '' : 's'} to the Board? Saved records will not be deleted.`)) return
               setArchived((items) => items.filter((item) => !ids.includes(item.id)))
               setArchiveSelection([])
-              notify('Application deleted permanently')
+              notify('Applications returned to the Board')
             }}
           />
         )}
         {page === 'settings' && (
           <Settings
             user={user}
-            applications={applications}
+            applications={activeApplications}
             goalsEnabled={goalsEnabled}
             goalTarget={goalTarget}
             timeZone={timeZone}
@@ -287,15 +342,17 @@ function AuthenticatedApp({ user }: { user: User }) {
             notify={notify}
           />
         )}
+        </>}
       </main>
 
       {modal === 'details' && selected && (
         <DetailsModal
-          app={applications.find((item) => item.id === selected.id) || selected}
+        app={visibleApplications.find((item) => item.id === selected.id) || selected}
           tab={detailTab}
           setTab={setDetailTab}
           onClose={() => setModal(null)}
           onEvent={() => setModal('event')}
+        onEdit={() => setModal('edit')}
           onArchive={() => archiveApp(selected.id)}
           stageOptions={availableStages}
           timeZone={timeZone}
@@ -305,27 +362,30 @@ function AuthenticatedApp({ user }: { user: User }) {
           onDeleteStage={requestStageRemoval}
         />
       )}
-      {modal === 'add' && <AddApplication initialStage={addStage} onClose={() => setModal(null)} onQuick={() => { setImportStatus('idle'); setModal('quick') }} onSave={(app) => {
-        const id = Date.now()
-        const createdAt = new Date().toISOString()
-        setApplications((items) => [...items, hydrateApplication({ ...app, id, logo: app.company.charAt(0), tone: 'blue', notes: 0, createdAt, noteEntries: [], stageHistory: [{ id: `stage-${id}-0`, stage: app.stage, recordedAt: createdAt }] })])
-        setModal(null)
-        notify(`${app.company} added to ${app.stage}`)
-      }} />}
-      {modal === 'event' && selected && <EventModal app={selected} timeZone={timeZone} onClose={() => setModal('details')} onSave={() => { setModal('details'); notify('Event added to Google Calendar') }} />}
-      {modal === 'quick' && <QuickAdd status={importStatus} setStatus={setImportStatus} onClose={() => setModal(null)} onManual={() => setModal('add')} onSave={() => {
-        const id = Date.now()
-        const createdAt = new Date().toISOString()
-        setApplications((items) => [...items, hydrateApplication({ id, company: 'Miro', role: 'Senior Product Designer', stage: 'Interested', location: 'Remote · US', notes: 0, logo: 'M', tone: 'amber', salary: '$150k–$190k', type: 'Full-time', createdAt, noteEntries: [], stageHistory: [{ id: `stage-${id}-0`, stage: 'Interested', recordedAt: createdAt }] })])
-        setModal(null)
-        notify('Miro application imported')
-      }} />}
+      {modal === 'add' && <ApplicationForm
+        initialStage={addStage}
+        onClose={() => setModal(null)}
+        onQuick={() => { setImportStatus('idle'); setModal('quick') }}
+        onSave={handleCreateApplication}
+      />}
+      {modal === 'edit' && selected && <ApplicationForm
+        application={visibleApplications.find((item) => item.id === selected.id) || selected}
+        initialStage={selected.stage}
+        onClose={() => setModal('details')}
+        onSave={handleUpdateApplication}
+      />}
+      {modal === 'event' && selected && <EventModal app={selected} timeZone={timeZone} onClose={() => setModal('details')} onSave={() => { setModal('details'); notify('Calendar events are not saved in this version') }} />}
+      {modal === 'quick' && <QuickAdd status={importStatus} setStatus={setImportStatus} onClose={() => setModal(null)} onManual={() => setModal('add')} onSave={handleQuickAdd} />}
       {backwardMove && <BackwardMoveDialog correction={backwardMove} onClose={() => setBackwardMove(null)} onConfirm={confirmBackwardMove} />}
       {stageRemoval && <RemoveStageDialog stage={stageRemoval.entry.stage} onClose={() => setStageRemoval(null)} onConfirm={confirmStageRemoval} />}
-      {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={14} /></span><span>{toast}</span>{undoApplication ? <button onClick={() => {
-        replaceApplication(undoApplication)
-        setToast('')
-        setUndoApplication(null)
+      {toast && <div className={toastIsError ? 'toast toast-error' : 'toast'}><span className="toast-check"><Icon name={toastIsError ? 'close' : 'check'} size={14} /></span><span>{toast}</span>{undoApplication ? <button onClick={() => {
+        void persistStageChange(undoApplication.id, undoApplication.stage, getStageHistory(undoApplication)).then((saved) => {
+          if (saved) {
+            setToast('')
+            setUndoApplication(null)
+            notify('Application move undone')
+          }
+        })
       }}>Undo</button> : <button onClick={() => setToast('')}>Dismiss</button>}</div>}
     </div>
   )
@@ -346,6 +406,15 @@ function UserAvatar({ user, size = '' }: { user: User; size?: string }) {
 
 function LoadingScreen() {
   return <div className="auth-loading" role="status"><Logo /><span>Loading your workspace…</span></div>
+}
+
+function ApplicationsError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <div className="application-load-error" role="alert">
+    <span><Icon name="inbox" size={24} /></span>
+    <h2>Applications could not be loaded</h2>
+    <p>{message}</p>
+    <button className="primary-button" onClick={onRetry}>Retry</button>
+  </div>
 }
 
 function AuthScreen({ onSignIn, isSigningIn, error }: { onSignIn: () => void; isSigningIn: boolean; error: string | null }) {
@@ -410,8 +479,8 @@ function MobileNav({ page, user, onSignOut, onClose, onNavigate }: { page: Page;
 type DashboardProps = {
   applications: Application[]; stageOptions: string[]; timeZone: string; query: string; setQuery: (v: string) => void
   filterOpen: boolean; setFilterOpen: (v: boolean) => void; filterStage: string; setFilterStage: (v: string) => void
-  onAdd: () => void; onAddToStage: (stage: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: number, stage: string) => void
-  onArchive: (id: number) => void; dragged: number | null; setDragged: (id: number | null) => void
+  onAdd: () => void; onAddToStage: (stage: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: string, stage: string) => void
+  onArchive: (id: string) => void; dragged: string | null; setDragged: (id: string | null) => void
   goalsEnabled: boolean; goalTarget: number; onConfigureGoals: () => void
 }
 
@@ -548,13 +617,13 @@ function Dashboard(props: DashboardProps) {
   )
 }
 
-function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequestMove, onMove, onArchive, setDragged }: { stage: string; items: Application[]; mobile: boolean; timeZone: string; onAdd: (stage: string) => void; onDetails: (app: Application) => void; onRequestMove: (app: Application) => void; onMove: (id: number, stage: string) => void; onArchive: (id: number) => void; setDragged: (id: number | null) => void }) {
-  const [menu, setMenu] = useState<number | null>(null)
+function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequestMove, onMove, onArchive, setDragged }: { stage: string; items: Application[]; mobile: boolean; timeZone: string; onAdd: (stage: string) => void; onDetails: (app: Application) => void; onRequestMove: (app: Application) => void; onMove: (id: string, stage: string) => void; onArchive: (id: string) => void; setDragged: (id: string | null) => void }) {
+  const [menu, setMenu] = useState<string | null>(null)
   const [columnMenu, setColumnMenu] = useState(false)
   const cardMenuRef = useDismissibleMenu(menu !== null, () => setMenu(null))
   const columnMenuRef = useDismissibleMenu(columnMenu, () => setColumnMenu(false))
   return (
-    <div className="kanban-column" data-kanban-column onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = Number(e.dataTransfer.getData('appId')); if (id) onMove(id, stage) }}>
+    <div className="kanban-column" data-kanban-column onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData('appId'); if (id) onMove(id, stage) }}>
       {!mobile && <div className="column-header"><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><h3>{stage}</h3><span className="count">{items.length}</span><button onClick={() => setColumnMenu(!columnMenu)} aria-label={`${stage} options`} aria-expanded={columnMenu}><Icon name="dots" size={17} /></button>{columnMenu && <div className="card-menu column-menu" ref={columnMenuRef}><button onClick={() => { onAdd(stage); setColumnMenu(false) }}><Icon name="plus" />Add application</button></div>}</div>}
       <div className="column-body">
         {items.map((app) => <article className="application-card" key={app.id} draggable={!mobile} onDragStart={(e) => { e.dataTransfer.setData('appId', String(app.id)); setDragged(app.id) }} onDragEnd={() => setDragged(null)} onClick={() => onDetails(app)}>
@@ -648,7 +717,7 @@ function GoalsWidget({ target, onConfigure }: { target: number; onConfigure: () 
   return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{completed}/{target}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${pct}%` }} /></div><p>Goal progress tracking is not available yet.</p></section>
 }
 
-function DetailsModal({ app, tab, setTab, onClose, onEvent, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: number, note: { id?: string; title?: string; body: string }) => void; onDeleteNote: (applicationId: number, noteId: string) => void; onDeleteStage: (applicationId: number, entry: StageHistoryEntry) => void }) {
+function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => void; onDeleteNote: (applicationId: string, noteId: string) => void; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {
   const [noteEditor, setNoteEditor] = useState<{ id?: string; title: string; body: string } | null>(null)
   const [noteMenu, setNoteMenu] = useState<string | null>(null)
   const [timelineMenu, setTimelineMenu] = useState<string | null>(null)
@@ -662,8 +731,8 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onArchive, stageOpti
     <div className="detail-actions"><button className="primary-button" onClick={onEvent}><Icon name="calendar" />Add event</button><select value={app.stage} onChange={(e) => onMove(e.target.value)}>{stageOptions.map((stage) => <option key={stage}>{stage}</option>)}</select><button className="icon-button" onClick={onArchive} aria-label="Archive"><Icon name="archive" /></button></div>
     <div className="tabs">{['Overview', 'Notes', 'Timeline', 'Events'].map((item) => <button className={tab === item ? 'active' : ''} onClick={() => setTab(item)} key={item}>{item}{item === 'Notes' && <span>{app.notes}</span>}</button>)}</div>
     <div className="detail-content">
-      {tab === 'Overview' && <><div className="detail-section"><div className="section-heading"><h3>Application details</h3><button><Icon name="edit" size={15} />Edit</button></div><dl className="detail-grid"><div><dt>Company</dt><dd>{app.company}</dd></div><div><dt>Employment type</dt><dd>{app.type || 'Full-time'}</dd></div><div><dt>Location</dt><dd>{app.location}</dd></div><div><dt>Compensation</dt><dd>{app.salary || 'Not specified'}</dd></div><div><dt>Application date</dt><dd>{app.date || 'Not yet applied'}</dd></div><div><dt>Current stage</dt><dd><span className="stage-pill">{app.stage}</span></dd></div></dl></div>
-        <div className="detail-section"><div className="section-heading"><h3>Job posting</h3><button><Icon name="link" size={15} />Open original</button></div><p className="description">Join the product design team to shape thoughtful, high-quality experiences used by teams around the world. You’ll work closely with product and engineering to turn complex workflows into simple, intuitive tools.</p><button className="show-more">Show full description <Icon name="chevron" size={14} /></button></div>
+      {tab === 'Overview' && <><div className="detail-section"><div className="section-heading"><h3>Application details</h3><button onClick={onEdit}><Icon name="edit" size={15} />Edit</button></div><dl className="detail-grid"><div><dt>Company</dt><dd>{app.company}</dd></div><div><dt>Employment type</dt><dd>{app.type || 'Not specified'}</dd></div><div><dt>Location</dt><dd>{app.location}</dd></div><div><dt>Compensation</dt><dd>{app.salary || 'Not specified'}</dd></div><div><dt>Application date</dt><dd>{app.date || 'Not yet applied'}</dd></div><div><dt>Current stage</dt><dd><span className="stage-pill">{app.stage}</span></dd></div></dl></div>
+        <div className="detail-section"><div className="section-heading"><h3>Job posting</h3>{app.jobPostingUrl && <a className="text-button" href={app.jobPostingUrl} target="_blank" rel="noreferrer"><Icon name="link" size={15} />Open original</a>}</div><p className="description">{app.description || 'No job description added.'}</p></div>
         <div className="detail-section"><div className="section-heading"><h3>Next up</h3></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>{app.stage === 'Assessment' ? 'Assessment deadline' : 'Interview'}</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div><button onClick={onEvent}>Edit</button></div> : <div className="empty-inline">No upcoming events. <button onClick={onEvent}>Add one</button></div>}</div></>}
       {tab === 'Notes' && <div className="detail-section notes-section"><div className="section-heading"><h3>Notes</h3>{!noteEditor && <button onClick={() => setNoteEditor({ title: '', body: '' })}><Icon name="plus" size={15} />Add note</button>}</div>
         {noteEditor && <NoteEditor note={noteEditor} onCancel={() => setNoteEditor(null)} onSave={(note) => { onSaveNote(app.id, note); setNoteEditor(null) }} />}
@@ -694,17 +763,75 @@ function NoteEditor({ note, onCancel, onSave }: { note: { id?: string; title: st
   return <div className="note-editor"><label>Title <span>Optional</span><input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Recruiter conversation" /></label><label>Note <span>Required</span><textarea value={body} onChange={(event) => setBody(event.target.value)} placeholder="Write your note..." /></label><div><button className="secondary-button" onClick={onCancel}>Cancel</button><button className="primary-button" disabled={!body.trim()} onClick={() => onSave({ id: note.id, title, body })}>Save note</button></div></div>
 }
 
-function AddApplication({ initialStage, onClose, onQuick, onSave }: { initialStage: string; onClose: () => void; onQuick: () => void; onSave: (app: Application) => void }) {
-  const [company, setCompany] = useState('')
-  const [role, setRole] = useState('')
-  const [stage, setStage] = useState(initialStage)
-  const [location, setLocation] = useState('')
+function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }: { application?: Application; initialStage: string; onClose: () => void; onQuick?: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {
+  const [company, setCompany] = useState(application?.company || '')
+  const [role, setRole] = useState(application?.role || '')
+  const [stage, setStage] = useState(application?.stage || initialStage)
+  const [location, setLocation] = useState(application?.location || '')
+  const [date, setDate] = useState(application?.date || '')
+  const [jobPostingUrl, setJobPostingUrl] = useState(application?.jobPostingUrl || '')
+  const [description, setDescription] = useState(application?.description || '')
+  const [salary, setSalary] = useState(application?.salary || '')
+  const [type, setType] = useState(application?.type || 'Full-time')
+  const [isSaving, setIsSaving] = useState(false)
+  const [error, setError] = useState('')
   const stageOptions = stages.includes(initialStage) ? stages : [initialStage, ...stages]
-  return <div className="modal-backdrop center" onMouseDown={onClose}><section className="dialog wide-dialog" onMouseDown={(e) => e.stopPropagation()}>
-    <div className="dialog-header"><div><h2>Add application</h2><p>Save the essentials now. You can add details anytime.</p></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
-    <button className="import-banner" onClick={onQuick}><span><Icon name="sparkle" /></span><div><b>Save time with Quick Add</b><small>Paste a job posting URL and we'll fill in the details.</small></div><Icon name="chevron" /></button>
-    <div className="form-grid"><label>Company name <span>*</span><input autoFocus value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Acme" /></label><label>Position title <span>*</span><input value={role} onChange={(e) => setRole(e.target.value)} placeholder="e.g. Product Designer" /></label><label>Location<input value={location} onChange={(e) => setLocation(e.target.value)} placeholder="City, state, or Remote" /></label><label>Employment type<select><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label><label>Current stage<select value={stage} onChange={(e) => setStage(e.target.value)}>{stageOptions.map((item) => <option key={item}>{item}</option>)}</select></label><label>Application date<input type="date" /></label><label className="full">Job posting URL<input placeholder="https://..." /></label><label className="full">Job description<textarea placeholder="Paste the job description or add your own notes..." /></label></div>
-    <div className="dialog-footer"><button className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={!company || !role} onClick={() => onSave({ id: 0, company, role, stage, location: location || 'Remote', notes: 0, logo: '', tone: 'blue', type: 'Full-time' })}>Add application</button></div>
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const trimmedCompany = company.trim()
+    const trimmedRole = role.trim()
+    if (!trimmedCompany || !trimmedRole) {
+      setError('Company name and position title are required.')
+      return
+    }
+    if (!stages.includes(stage)) {
+      setError('Select a valid hiring stage.')
+      return
+    }
+    if (jobPostingUrl.trim()) {
+      try {
+        const url = new URL(jobPostingUrl.trim())
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Unsupported protocol')
+      } catch {
+        setError('Enter a valid job posting URL beginning with http:// or https://.')
+        return
+      }
+    }
+    const parsedDate = date ? Date.parse(`${date}T00:00:00Z`) : Number.NaN
+    if (date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsedDate) || new Date(parsedDate).toISOString().slice(0, 10) !== date)) {
+      setError('Enter a valid application date.')
+      return
+    }
+
+    setError('')
+    setIsSaving(true)
+    try {
+      await onSave({
+        company: trimmedCompany,
+        role: trimmedRole,
+        stage,
+        location: location.trim() || 'Remote',
+        date: date || undefined,
+        jobPostingUrl: jobPostingUrl.trim() || undefined,
+        description: description.trim() || undefined,
+        salary: salary.trim() || undefined,
+        type,
+      })
+    } catch (saveError) {
+      setError(getApplicationErrorMessage(saveError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  return <div className="modal-backdrop center" onMouseDown={isSaving ? undefined : onClose}><section className="dialog wide-dialog" onMouseDown={(event) => event.stopPropagation()}>
+    <form onSubmit={(event) => void submit(event)}>
+      <div className="dialog-header"><div><h2>{application ? 'Edit application' : 'Add application'}</h2><p>{application ? 'Update your opportunity details.' : 'Save the essentials now. You can add details anytime.'}</p></div><button className="icon-button" type="button" onClick={onClose} disabled={isSaving} aria-label="Close application form"><Icon name="close" /></button></div>
+      {onQuick && <button className="import-banner" type="button" onClick={onQuick}><span><Icon name="sparkle" /></span><div><b>Save time with Quick Add</b><small>Paste a job posting URL and we'll fill in the details.</small></div><Icon name="chevron" /></button>}
+      <div className="form-grid"><label>Company name <span>*</span><input autoFocus required value={company} onChange={(event) => setCompany(event.target.value)} placeholder="e.g. Acme" /></label><label>Position title <span>*</span><input required value={role} onChange={(event) => setRole(event.target.value)} placeholder="e.g. Product Designer" /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="City, state, or Remote" /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label>{application ? <label>Current stage<input value={stage} readOnly /></label> : <label>Current stage<select value={stage} onChange={(event) => setStage(event.target.value)}>{stageOptions.map((item) => <option key={item}>{item}</option>)}</select></label>}<label>Application date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} placeholder="Optional" /></label><label className="full">Job posting URL<input type="url" value={jobPostingUrl} onChange={(event) => setJobPostingUrl(event.target.value)} placeholder="https://..." /></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Paste the job description or add your own notes..." /></label></div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="dialog-footer"><button className="secondary-button" type="button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={isSaving}>{isSaving ? 'Saving…' : application ? 'Save changes' : 'Add application'}</button></div>
+    </form>
   </section></div>
 }
 
@@ -720,28 +847,59 @@ function EventModal({ app, timeZone, onClose, onSave }: { app: Application; time
   </section></div>
 }
 
-function QuickAdd({ status, setStatus, onClose, onManual, onSave }: { status: 'idle' | 'loading' | 'ready' | 'error'; setStatus: (status: 'idle' | 'loading' | 'ready' | 'error') => void; onClose: () => void; onManual: () => void; onSave: () => void }) {
+function QuickAdd({ status, setStatus, onClose, onManual, onSave }: { status: 'idle' | 'loading' | 'ready' | 'error'; setStatus: (status: 'idle' | 'loading' | 'ready' | 'error') => void; onClose: () => void; onManual: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {
   const [url, setUrl] = useState('')
+  const [company, setCompany] = useState('Miro')
+  const [role, setRole] = useState('Senior Product Designer')
+  const [location, setLocation] = useState('Remote · US')
+  const [salary, setSalary] = useState('$150k–$190k')
+  const [type, setType] = useState('Full-time')
+  const [stage, setStage] = useState('Interested')
+  const [description, setDescription] = useState('Help shape collaborative experiences for distributed product teams. Partner with product and engineering to define and deliver intuitive workflows...')
+  const [isSaving, setIsSaving] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const extract = () => {
-    if (!url.startsWith('http')) { setStatus('error'); return }
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Unsupported protocol')
+    } catch {
+      setStatus('error')
+      return
+    }
     setStatus('loading')
     window.setTimeout(() => setStatus('ready'), 1100)
   }
-  return <div className="modal-backdrop center" onMouseDown={onClose}><section className="dialog" onMouseDown={(e) => e.stopPropagation()}>
-    <div className="dialog-header"><div><h2>Quick add from URL</h2><p>Paste a job posting and review the details before saving.</p></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
+  const save = async () => {
+    if (!company.trim() || !role.trim() || !stages.includes(stage)) {
+      setSaveError('Company, position title, and a valid hiring stage are required.')
+      return
+    }
+    setIsSaving(true)
+    setSaveError('')
+    try {
+      await onSave({ company: company.trim(), role: role.trim(), location: location.trim() || 'Remote', stage, salary: salary.trim() || undefined, type, description: description.trim() || undefined, jobPostingUrl: url })
+    } catch (error) {
+      setSaveError(getApplicationErrorMessage(error))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+  return <div className="modal-backdrop center" onMouseDown={isSaving ? undefined : onClose}><section className="dialog" onMouseDown={(e) => e.stopPropagation()}>
+    <div className="dialog-header"><div><h2>Quick add from URL</h2><p>Paste a job posting and review the details before saving.</p></div><button className="icon-button" onClick={onClose} disabled={isSaving}><Icon name="close" /></button></div>
     {status !== 'ready' ? <div className="quick-body"><div className="quick-icon"><Icon name="link" size={24} /></div><label>Job posting URL<div className={status === 'error' ? 'url-input error' : 'url-input'}><Icon name="link" /><input value={url} onChange={(e) => { setUrl(e.target.value); if (status === 'error') setStatus('idle') }} placeholder="https://company.com/jobs/..." /></div>{status === 'error' && <small className="field-error">Enter a valid URL beginning with http.</small>}</label>{status === 'loading' && <div className="extracting"><span className="spinner" /><div><b>Reading job posting…</b><small>Finding company, role, location, and compensation.</small></div></div>}<p className="quick-privacy">This is a simulated import. No information is sent or saved until you review it.</p></div> :
-      <div className="quick-review"><div className="success-banner"><span><Icon name="check" /></span><div><b>Job details found</b><small>Review and edit anything that doesn't look right.</small></div></div><div className="form-grid"><label>Company<input defaultValue="Miro" /></label><label>Position title<input defaultValue="Senior Product Designer" /></label><label>Location<input defaultValue="Remote · US" /></label><label>Compensation<input defaultValue="$150k–$190k" /></label><label>Employment type<select defaultValue="Full-time"><option>Full-time</option></select></label><label>Stage<select><option>Interested</option><option>Applied</option></select></label><label className="full">Job description<textarea defaultValue="Help shape collaborative experiences for distributed product teams. Partner with product and engineering to define and deliver intuitive workflows..." /></label></div></div>}
-    <div className="dialog-footer split"><button className="text-button" onClick={onManual}>Enter manually instead</button><div><button className="secondary-button" onClick={onClose}>Cancel</button>{status === 'ready' ? <button className="primary-button" onClick={onSave}>Save application</button> : <button className="primary-button" disabled={status === 'loading'} onClick={extract}>{status === 'loading' ? 'Importing…' : 'Import details'}</button>}</div></div>
+      <div className="quick-review"><div className="success-banner"><span><Icon name="check" /></span><div><b>Demo details ready</b><small>Quick Add is simulated; review and edit these fields before saving.</small></div></div><div className="form-grid"><label>Company<input value={company} onChange={(event) => setCompany(event.target.value)} /></label><label>Position title<input value={role} onChange={(event) => setRole(event.target.value)} /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label><label>Stage<select value={stage} onChange={(event) => setStage(event.target.value)}>{stages.map((option) => <option key={option}>{option}</option>)}</select></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} /></label></div></div>}
+    {saveError && <p className="form-error" role="alert">{saveError}</p>}
+    <div className="dialog-footer split"><button className="text-button" disabled={isSaving} onClick={onManual}>Enter manually instead</button><div><button className="secondary-button" disabled={isSaving} onClick={onClose}>Cancel</button>{status === 'ready' ? <button className="primary-button" disabled={isSaving} onClick={() => void save()}>{isSaving ? 'Saving…' : 'Save application'}</button> : <button className="primary-button" disabled={status === 'loading' || isSaving} onClick={extract}>{status === 'loading' ? 'Importing…' : 'Import details'}</button>}</div></div>
   </section></div>
 }
 
-function Archive({ items, selection, setSelection, onRestore, onDelete }: { items: Application[]; selection: number[]; setSelection: (ids: number[]) => void; onRestore: (id: number) => void; onDelete: (ids: number[]) => void }) {
+function Archive({ items, selection, setSelection, onRestore, onDelete }: { items: Application[]; selection: string[]; setSelection: (ids: string[]) => void; onRestore: (id: string) => void; onDelete: (ids: string[]) => void }) {
   const [query, setQuery] = useState('')
   const visible = items.filter((item) => `${item.company} ${item.role}`.toLowerCase().includes(query.toLowerCase()))
-  return <div className="content-page"><div className="page-header archive-header"><div><div className="header-kicker">WORKSPACE</div><h1>Archive</h1><p>Restore applications to their previous stage or remove them permanently.</p></div>{items.length > 0 && <button className="danger-button" onClick={() => onDelete(items.map((item) => item.id))}><Icon name="trash" />Delete all</button>}</div>
-    <section className="archive-panel"><div className="archive-tools"><div className="search-field"><Icon name="search" /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search archive..." /></div>{selection.length > 0 && <div className="bulk-actions"><span>{selection.length} selected</span><button onClick={() => selection.forEach(onRestore)}>Restore</button><button className="danger-text" onClick={() => onDelete(selection)}><Icon name="trash" size={15} />Delete</button></div>}</div>
+  return <div className="content-page"><div className="page-header archive-header"><div><div className="header-kicker">WORKSPACE</div><h1>Archive</h1><p>Archived items are hidden for this session; saved records remain in Firestore.</p></div>{items.length > 0 && <button className="secondary-button" onClick={() => onDelete(items.map((item) => item.id))}>Return all to Board</button>}</div>
+    <section className="archive-panel"><div className="archive-tools"><div className="search-field"><Icon name="search" /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search archive..." /></div>{selection.length > 0 && <div className="bulk-actions"><span>{selection.length} selected</span><button onClick={() => selection.forEach(onRestore)}>Restore</button><button onClick={() => onDelete(selection)}>Return to Board</button></div>}</div>
       {visible.length === 0 ? <div className="archive-empty"><span><Icon name="archive" size={28} /></span><h2>{items.length === 0 ? 'Your archive is empty' : 'No matches found'}</h2><p>{items.length === 0 ? 'Archived applications will appear here. You can restore them anytime.' : 'Try a different company or position title.'}</p></div> :
-      <div className="archive-table"><div className="archive-row archive-table-head"><label><input type="checkbox" checked={selection.length === visible.length} onChange={(e) => setSelection(e.target.checked ? visible.map((item) => item.id) : [])} /><span /></label><span>APPLICATION</span><span>PREVIOUS STAGE</span><span>ARCHIVED</span><span /></div>{visible.map((app) => <div className="archive-row" key={app.id}><label><input type="checkbox" checked={selection.includes(app.id)} onChange={(e) => setSelection(e.target.checked ? [...selection, app.id] : selection.filter((id) => id !== app.id))} /><span /></label><div className="archived-company"><span className={`company-logo ${app.tone}`}>{app.logo}</span><div><b>{app.company}</b><small>{app.role}</small></div></div><span><i className="stage-pill">{app.stage}</i></span><span className="archive-date">May 18, 2025</span><div className="row-actions"><button onClick={() => onRestore(app.id)}>Restore</button><button className="icon-button danger-text" onClick={() => onDelete([app.id])}><Icon name="trash" /></button></div></div>)}</div>}
+      <div className="archive-table"><div className="archive-row archive-table-head"><label><input type="checkbox" checked={visible.length > 0 && visible.every((item) => selection.includes(item.id))} onChange={(e) => setSelection(e.target.checked ? [...new Set([...selection, ...visible.map((item) => item.id)])] : selection.filter((id) => !visible.some((item) => item.id === id)))} /><span /></label><span>APPLICATION</span><span>PREVIOUS STAGE</span><span>ARCHIVED</span><span /></div>{visible.map((app) => <div className="archive-row" key={app.id}><label><input type="checkbox" checked={selection.includes(app.id)} onChange={(e) => setSelection(e.target.checked ? [...selection, app.id] : selection.filter((id) => id !== app.id))} /><span /></label><div className="archived-company"><span className={`company-logo ${app.tone}`}>{app.logo}</span><div><b>{app.company}</b><small>{app.role}</small></div></div><span><i className="stage-pill">{app.stage}</i></span><span className="archive-date">Session only</span><div className="row-actions"><button onClick={() => onRestore(app.id)}>Restore</button><button className="icon-button" aria-label="Return to Board" onClick={() => onDelete([app.id])}><Icon name="arrow" /></button></div></div>)}</div>}
     </section>
   </div>
 }

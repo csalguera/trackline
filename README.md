@@ -41,7 +41,10 @@ The project is designed for students, recent graduates, career changers, and oth
 
 - **Google authentication** — Firebase Authentication supports Google sign-in and account creation, persists sessions across browser restarts, and protects authenticated views.
 - **Account-aware profile** — The sidebar, mobile navigation, and profile settings display the signed-in Google account's name, email, and photo when available.
-- **Per-account browser data** — Applications and preferences are stored under keys scoped to the authenticated Firebase UID. New accounts start with an empty board.
+- **Cloud application storage** — Applications are loaded and synchronized through a Firestore subcollection owned by the signed-in Firebase UID.
+- **Application editing** — Company, position, location, employment type, application date, compensation, job URL, and description can be updated without replacing stage history or other metadata.
+- **Persisted stage movement** — Hiring-stage changes, backward-move corrections, and stage history are stored together on the application document.
+- **Per-account preferences** — Daily goal and time-zone preferences remain browser-local and are stored under keys scoped to the authenticated Firebase UID.
 - **Kanban application board** — Applications are grouped by hiring stage, including Interested, Applied, Phone Screen, Assessment, Interview, Final Interview, and Offer.
 - **Application creation** — Users can add an application manually with company, role, location, employment type, stage, and related fields.
 - **Application details** — Application cards open a detail drawer with overview, notes, timeline, and events views.
@@ -54,7 +57,7 @@ The project is designed for students, recent graduates, career changers, and oth
 - **Search** — The board searches companies, roles, and locations.
 - **Hiring-stage filtering** — The board filter menu limits visible applications to a selected stage.
 - **Archiving and restoration** — Applications can be archived and later restored to their previous stage.
-- **Archive management** — Archived applications can be searched, selected, restored, or permanently deleted.
+- **Archive management** — Archived applications can be searched, selected, and restored; archive changes are temporary and do not delete stored records.
 - **Daily goals** — Users can enable a daily application target and view progress against a hard-coded demonstration progress count.
 - **Upcoming events widget** — The dashboard displays prototype recruiter calls, reviews, and interview deadlines.
 - **Event dialog** — Applications can open an event form for interviews, assessments, follow-ups, or other events with time-zone options.
@@ -72,9 +75,9 @@ The following interactions are user-interface demonstrations rather than integra
 - Quick Add validates a URL and simulates a one-second import, then presents fixed demonstration application data.
 - Daily Goal progress is not currently calculated from applications created during the current day.
 - The upcoming-event list is a neutral disconnected state; it does not update from user-created events.
-- Application overview editing, job-posting links, and the “show full description” controls are currently presentational rather than fully editable or external-link features.
+- Notes and archive changes are session-only. Archiving only hides an application for the current session; it does not change or delete the Firestore document.
+- Application overview editing now saves the supported application fields, and a provided job posting URL can be opened. Job descriptions are shown in full rather than fetched from a URL.
 - Google Calendar, dark appearance, and hiring-stage reorder/rename/add controls are demonstrations rather than working integrations or saved preferences.
-- The archive collection persists only for the current React session. Archived applications are not saved to localStorage and do not remain in the Archive page after a reload.
 
 ## Technology Stack
 
@@ -86,11 +89,12 @@ The following interactions are user-interface demonstrations rather than integra
 | Vite 8              | Development server and production bundling                                      |
 | Tailwind CSS 4      | Tailwind theme and utility integration                                          |
 | `@tailwindcss/vite` | Tailwind CSS 4 Vite integration                                                 |
-| Firebase            | Firebase Authentication with Google sign-in                                    |
+| Firebase            | Authentication and Cloud Firestore using the modular JavaScript SDK            |
+| `@firebase/rules-unit-testing` | Firestore security-rule tests against the Firebase Emulator Suite       |
 | Custom CSS          | Primary visual implementation, layout, responsive states, and component styling |
 | Oxlint              | JavaScript and React linting                                                    |
 
-No database, backend API, or frontend UI framework is used. Firebase is currently used only for Authentication; Cloud Firestore is not configured.
+No custom backend API or frontend UI framework is used. Cloud Firestore stores the supported application records; notes, archive state, events, and preferences are not fully synchronized.
 
 ## Getting Started
 
@@ -133,6 +137,37 @@ Replace `<repository-url>` with the repository's GitHub or source-control URL.
 6. Restart the Vite development server after changing environment variables.
 
 Firebase Authentication uses browser-local persistence, so users remain signed in across refreshes and browser restarts until they sign out. The app waits for Firebase to resolve the saved session before showing either the landing screen or authenticated workspace.
+
+### Enable Cloud Firestore
+
+1. In the same Firebase project, open **Build → Firestore Database** and create a database.
+2. Deploy the repository's `firestore.rules` before using application writes. The rules restrict each user to `users/{uid}/applications/{applicationId}` where `{uid}` matches the authenticated Firebase UID; deletes and unrelated document paths are denied.
+3. The included `firebase.json` maps the rules file and configures the local Firestore Emulator. It intentionally does not contain a project ID.
+
+Deploy rules with the Firebase CLI after signing in and selecting your project:
+
+```bash
+firebase login
+firebase deploy --only firestore:rules --project <your-firebase-project-id>
+```
+
+You can also copy `firestore.rules` into **Firestore Database → Rules** in the Firebase Console and publish them there. Rules are not deployed automatically.
+
+### Test Firestore security rules
+
+The rules test suite uses the Firestore Emulator and does not access a production Firebase project. In one terminal, start the emulator:
+
+```bash
+firebase emulators:start --only firestore --project demo-trackline
+```
+
+In another terminal, run:
+
+```bash
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 npm run test:rules
+```
+
+The tests cover authenticated ownership, unauthenticated access, cross-user access, immutable creation timestamps, valid stages, and denied deletion.
 
 ### Start the development server
 
@@ -192,8 +227,11 @@ final-project/
 │   │   └── timezones.ts
 │   ├── hooks/
 │   │   ├── useAuth.ts
+│   │   ├── useApplications.ts
 │   │   ├── useDismissibleMenu.ts
 │   │   └── useSingleColumnBoard.ts
+│   ├── services/
+│   │   └── applicationService.ts
 │   ├── types/
 │   │   └── application.ts
 │   ├── utils/
@@ -204,6 +242,8 @@ final-project/
 │   ├── index.css
 │   └── main.tsx
 ├── index.html
+├── firebase.json
+├── firestore.rules
 ├── package.json
 ├── package-lock.json
 ├── tsconfig.json
@@ -216,7 +256,10 @@ final-project/
 
 - `src/App.tsx` — Application state, navigation, dashboard composition, dialogs, drawers, archive, and settings behaviors.
 - `src/contexts/AuthContext.tsx` and `src/hooks/useAuth.ts` — Firebase auth state, Google sign-in, and sign-out.
-- `src/lib/firebase.ts` — Validates Vite environment configuration and initializes the Firebase app and Authentication instance.
+- `src/hooks/useApplications.ts` and `src/services/applicationService.ts` — UID-scoped Firestore subscriptions, document creation, edits, and stage-history updates.
+- `src/lib/firebase.ts` — Validates Vite environment configuration and initializes the shared Firebase app, Authentication, and Firestore instances.
+- `firestore.rules` — User-owned application authorization and document validation.
+- `firebase.json` — Firebase CLI mapping for rules deployment and local Firestore Emulator use.
 - `src/components/` — Shared reusable presentation components. It currently contains the icon component.
 - `src/data/` — Seed applications and common time-zone values.
 - `src/hooks/` — Reusable hooks for menu dismissal and mobile board behavior.
@@ -236,23 +279,24 @@ Most application-specific UI remains consolidated in `src/App.tsx`. Supporting t
 4. **Update progress** — Move an application by drag-and-drop on desktop or by changing its stage in the application controls.
 5. **Open application details** — Review the overview, add or edit notes, inspect stage history, and open the event form.
 6. **Record context** — Use notes for recruiter conversations, preparation, assessments, interviews, or follow-up details.
-7. **Archive inactive opportunities** — Move applications out of the active board and restore or permanently delete them from the Archive page.
+7. **Archive inactive opportunities** — Hide applications from the active board for the current session, then return them from the Archive page when needed.
 8. **Configure preferences** — Adjust the daily goal and time zone through Settings.
 
 ## Data Management and Persistence
 
-Trackline uses Firebase Authentication for identity and browser `localStorage` for application data and preferences; it does not use a backend or external database.
+Trackline uses Firebase Authentication for identity and Cloud Firestore for application records. Application documents are stored at `users/{uid}/applications/{applicationId}` and the Firestore listener is the source of truth for the board.
 
-- Applications are stored under `trackline:<Firebase UID>:applications`.
+- Firestore document IDs are the canonical application IDs. Documents include a stable `stageId` alongside the existing display label, a date-only `date` string, Timestamp-valued stage history, and server-generated `createdAt`/`updatedAt` metadata.
+- Firestore rules deny unauthenticated access, enforce UID ownership, validate required application fields and stages, preserve original creation timestamps, and deny deletes.
 - Goals are stored under `trackline:<Firebase UID>:goals`.
 - The selected time zone is stored under `trackline:<Firebase UID>:time-zone`.
-- Application changes, including stage history and notes, are written to localStorage through React effects.
-- A new account starts with an empty board. Existing unscoped prototype data is left untouched and is not imported into an account.
-- Archived applications are kept in memory for the current signed-in session only. They are not included in the application localStorage write and are lost on reload.
-- `localStorage` failures fall back to in-memory application behavior where the code includes storage guards.
-- Firebase Authentication identifies users but does not synchronize applications or preferences across devices. Cloud Firestore, server-enforced data access, and cross-device synchronization are not implemented.
+- Existing unscoped prototype application data is left untouched and is not imported into Firestore.
+- Notes remain editable in the current session but are not written to Firestore. Archive state is also temporary; removing an item from the archive returns it to the board and never deletes its document.
+- Calendar events, daily goal progress, and other settings do not have Firestore persistence.
+- Preference `localStorage` failures fall back to in-memory behavior where storage guards are implemented.
+- Applications synchronize between devices when signed into the same Firebase account. Preferences and the temporary features listed above do not.
 
-Because data is browser-local, applications and preferences are not synchronized across devices or browser profiles. Clearing site data removes persisted application, goal, and time-zone values.
+Clearing browser site data removes the local goals and time-zone preferences but does not delete Firestore application records.
 
 ## Responsive Design
 
@@ -267,17 +311,19 @@ The interface uses desktop, tablet, and mobile CSS breakpoints:
 
 ## Development Status
 
-Trackline is an active university final-project implementation. Google authentication and the core board, application, note, timeline, archive, and local preference interfaces are implemented. Several settings and integration surfaces are intentionally demonstration-only.
+Trackline is an active university final-project implementation. Google authentication, Firestore-backed application records, and persisted stage movement are implemented. Notes, archive state, calendar integration, daily goal progress, and several settings remain demonstration-only or browser-local.
 
-Application data remains browser-local and is not backed up or synchronized. The Firebase setup must be completed for the current deployment domain before Google sign-in can be used.
+The Firebase project must have Authentication and Firestore configured, and the security rules must be deployed before cloud application management works.
 
 ## Roadmap
 
 - [x] Add real authentication and Google sign-in.
-- [ ] Persist applications and archived items in a cloud database.
+- [x] Persist job applications and stage movements in Cloud Firestore.
+- [ ] Persist archived items and notes in a cloud database.
 - [ ] Implement real Google Calendar event creation and synchronization.
 - [ ] Replace simulated URL import with reviewed job-posting data extraction.
-- [ ] Add complete application editing and removal workflows.
+- [x] Add application editing for supported job details.
+- [ ] Persist archive state across sessions without deleting application records.
 - [ ] Implement custom stage creation, reordering, and renaming.
 - [ ] Derive daily goal progress from persisted user actions.
 - [ ] Add application-level deadline and event state rather than prototype event data.
@@ -287,4 +333,4 @@ Application data remains browser-local and is not backed up or synchronized. The
 
 ## Academic Context
 
-Trackline originated as a React and TypeScript university final project focused on helping users organize a job search more consistently. The implementation emphasizes a clear user workflow, responsive interface design, local demonstration data, and a structure that can support future backend integration.
+Trackline originated as a React and TypeScript university final project focused on helping users organize a job search more consistently. The implementation emphasizes a clear user workflow, responsive interface design, Firebase-backed application data, and a structure that can support future integrations.

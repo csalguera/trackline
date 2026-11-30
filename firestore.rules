@@ -1,0 +1,84 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function ownsUserData(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function validStage(stageId, stage) {
+      return (stageId == 'interested' && stage == 'Interested')
+        || (stageId == 'applied' && stage == 'Applied')
+        || (stageId == 'phone-screen' && stage == 'Phone Screen')
+        || (stageId == 'assessment' && stage == 'Assessment')
+        || (stageId == 'interview' && stage == 'Interview')
+        || (stageId == 'final-interview' && stage == 'Final Interview')
+        || (stageId == 'offer' && stage == 'Offer');
+    }
+
+    function validOptionalText(value, maxLength) {
+      return value == null || (value is string && value.size() <= maxLength);
+    }
+
+    function validApplication(data) {
+      return data.keys().hasOnly([
+          'company', 'role', 'location', 'stage', 'stageId', 'date',
+          'jobPostingUrl', 'description', 'deadline', 'deadlineAt',
+          'notes', 'noteEntries', 'stageHistory', 'logo', 'tone',
+          'salary', 'type', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'company', 'role', 'location', 'stage', 'stageId', 'date',
+          'jobPostingUrl', 'description', 'deadline', 'deadlineAt',
+          'notes', 'noteEntries', 'stageHistory', 'logo', 'tone',
+          'salary', 'type', 'createdAt', 'updatedAt'
+        ])
+        && data.company is string
+        && data.company.size() > 0
+        && data.company.size() <= 200
+        && data.role is string
+        && data.role.size() > 0
+        && data.role.size() <= 200
+        && data.location is string
+        && data.location.size() <= 200
+        && data.stage is string
+        && data.stageId is string
+        && validStage(data.stageId, data.stage)
+        && (data.date == null || (data.date is string && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))
+        && (data.jobPostingUrl == null || (
+          data.jobPostingUrl is string
+          && data.jobPostingUrl.matches('^https?://[^\\s]+$')
+        ))
+        && validOptionalText(data.description, 20000)
+        && validOptionalText(data.deadline, 200)
+        && validOptionalText(data.deadlineAt, 100)
+        && data.notes is int
+        && data.notes >= 0
+        && data.noteEntries is list
+        && data.stageHistory is list
+        && data.stageHistory.size() > 0
+        && data.stageHistory.size() <= 100
+        && data.stageHistory[data.stageHistory.size() - 1].stageId == data.stageId
+        && data.stageHistory[data.stageHistory.size() - 1].stage == data.stage
+        && data.stageHistory[data.stageHistory.size() - 1].recordedAt is timestamp
+        && data.logo is string
+        && data.tone is string
+        && validOptionalText(data.salary, 100)
+        && validOptionalText(data.type, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{uid}/applications/{applicationId} {
+      allow read: if ownsUserData(uid);
+      allow create: if ownsUserData(uid)
+        && validApplication(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if ownsUserData(uid)
+        && validApplication(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,5 +1,4 @@
 import type { Application, NoteEntry, StageHistoryEntry } from '../types/application'
-import { seedApplications } from '../data/prototype'
 
 const seedStagePaths: Record<number, string[]> = {
   1: ['Interested'], 2: ['Interested'], 3: ['Interested', 'Applied'],
@@ -49,14 +48,18 @@ export function hydrateApplication(app: Application): Application {
   }
 }
 
-export function getInitialApplications() {
+export function getUserStorageKey(uid: string, key: 'applications' | 'goals' | 'time-zone') {
+  return `trackline:${uid}:${key}`
+}
+
+export function getInitialApplications(uid: string) {
   try {
-    const stored = JSON.parse(localStorage.getItem('trackline-applications') || 'null')
+    const stored = JSON.parse(localStorage.getItem(getUserStorageKey(uid, 'applications')) || 'null')
     if (Array.isArray(stored)) return stored.map(hydrateApplication)
   } catch {
-    // Prototype data is the fallback when storage is unavailable or invalid.
+    // Keep a new user's board empty when storage is unavailable or invalid.
   }
-  return seedApplications.map(hydrateApplication)
+  return []
 }
 
 export function getNotes(app: Application) {

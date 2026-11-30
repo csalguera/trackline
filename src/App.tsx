@@ -1,27 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './components/Icon'
-import { seedApplications, stages } from './data/prototype'
+import { stages } from './data/prototype'
 import { commonTimeZones } from './data/timezones'
 import { useDismissibleMenu } from './hooks/useDismissibleMenu'
 import { useSingleColumnBoard } from './hooks/useSingleColumnBoard'
+import { useAuth } from './hooks/useAuth'
 import type { Application, Modal, Page, StageHistoryEntry } from './types/application'
-import { detectBrowserTimeZone, formatTimestamp, formatEventTime, formatEventDate, formatEventDay, formatEventMonth, timeZoneLabel } from './utils/format'
-import { getInitialApplications, getNotes, getStageHistory, hydrateApplication } from './utils/applications'
-
-const events = [
-  { id: 5, company: 'Figma', type: 'Recruiter call', startsAt: '2026-11-04T10:00:00-08:00', tone: 'blue' },
-  { id: 7, company: 'Stripe', type: 'Portfolio review', startsAt: '2026-11-05T13:30:00-08:00', tone: 'violet' },
-  { id: 8, company: 'Loom', type: 'Final interview', startsAt: '2026-11-07T11:00:00-08:00', tone: 'teal' },
-]
+import type { User } from 'firebase/auth'
+import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
+import { getInitialApplications, getNotes, getStageHistory, getUserStorageKey, hydrateApplication } from './utils/applications'
 
 function Logo() {
   return <div className="brand-mark"><span /><span /><span /></div>
 }
 
 function App() {
-  const [signedIn, setSignedIn] = useState(true)
+  const { user, isLoading, isSigningIn, error, signInWithGoogle } = useAuth()
+
+  if (isLoading) return <LoadingScreen />
+  if (!user) return <AuthScreen onSignIn={() => void signInWithGoogle()} isSigningIn={isSigningIn} error={error} />
+
+  return <AuthenticatedApp key={user.uid} user={user} />
+}
+
+function AuthenticatedApp({ user }: { user: User }) {
+  const { error: authError, signOut } = useAuth()
   const [page, setPage] = useState<Page>('board')
-  const [applications, setApplications] = useState<Application[]>(getInitialApplications)
+  const [applications, setApplications] = useState<Application[]>(() => getInitialApplications(user.uid))
   const [archived, setArchived] = useState<Application[]>([])
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
@@ -38,21 +43,21 @@ function App() {
   const [mobileNav, setMobileNav] = useState(false)
   const [goalsEnabled, setGoalsEnabled] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem('trackline-goals') || 'null')?.enabled ?? false
+      return JSON.parse(localStorage.getItem(getUserStorageKey(user.uid, 'goals')) || 'null')?.enabled ?? false
     } catch {
       return false
     }
   })
   const [goalTarget, setGoalTarget] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem('trackline-goals') || 'null')?.target ?? 3
+      return JSON.parse(localStorage.getItem(getUserStorageKey(user.uid, 'goals')) || 'null')?.target ?? 3
     } catch {
       return 3
     }
   })
   const [timeZone, setTimeZone] = useState(() => {
     try {
-      return localStorage.getItem('trackline-time-zone') || detectBrowserTimeZone()
+      return localStorage.getItem(getUserStorageKey(user.uid, 'time-zone')) || detectBrowserTimeZone()
     } catch {
       return detectBrowserTimeZone()
     }
@@ -69,27 +74,27 @@ function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem('trackline-goals', JSON.stringify({ enabled: goalsEnabled, target: goalTarget }))
+      localStorage.setItem(getUserStorageKey(user.uid, 'goals'), JSON.stringify({ enabled: goalsEnabled, target: goalTarget }))
     } catch {
       // Keep the in-memory prototype functional when browser storage is unavailable.
     }
-  }, [goalsEnabled, goalTarget])
+  }, [user.uid, goalsEnabled, goalTarget])
 
   useEffect(() => {
     try {
-      localStorage.setItem('trackline-time-zone', timeZone)
+      localStorage.setItem(getUserStorageKey(user.uid, 'time-zone'), timeZone)
     } catch {
       // Keep the detected time zone for the current session when storage is unavailable.
     }
-  }, [timeZone])
+  }, [user.uid, timeZone])
 
   useEffect(() => {
     try {
-      localStorage.setItem('trackline-applications', JSON.stringify(applications))
+      localStorage.setItem(getUserStorageKey(user.uid, 'applications'), JSON.stringify(applications))
     } catch {
       // Keep the in-memory prototype functional when browser storage is unavailable.
     }
-  }, [applications])
+  }, [user.uid, applications])
 
   const notify = (message: string, undo: Application | null = null) => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current)
@@ -217,17 +222,16 @@ function App() {
     }, 0)
   }
 
-  if (!signedIn) return <AuthScreen onSignIn={() => setSignedIn(true)} />
-
   return (
     <div className="app-shell">
-      <Sidebar page={page} setPage={setPage} onSignOut={() => setSignedIn(false)} />
+      {authError && <div className="auth-feedback" role="alert">{authError}</div>}
+      <Sidebar page={page} setPage={setPage} user={user} onSignOut={() => void signOut()} />
       <header className="mobile-header">
         <button className="icon-button" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Icon name="menu" /></button>
         <div className="mobile-brand"><Logo /><strong>Trackline</strong></div>
-        <button className="avatar small-avatar" aria-label="Profile">AM</button>
+        <button className="avatar-button" onClick={() => setPage('settings')} aria-label="Open profile settings"><UserAvatar user={user} size="small-avatar" /></button>
       </header>
-      {mobileNav && <MobileNav page={page} onClose={() => setMobileNav(false)} onNavigate={(next) => { setPage(next); setMobileNav(false) }} />}
+      {mobileNav && <MobileNav page={page} user={user} onSignOut={() => void signOut()} onClose={() => setMobileNav(false)} onNavigate={(next) => { setPage(next); setMobileNav(false) }} />}
 
       <main className="main">
         {page === 'board' && (
@@ -270,6 +274,8 @@ function App() {
         )}
         {page === 'settings' && (
           <Settings
+            user={user}
+            applications={applications}
             goalsEnabled={goalsEnabled}
             goalTarget={goalTarget}
             timeZone={timeZone}
@@ -325,7 +331,24 @@ function App() {
   )
 }
 
-function AuthScreen({ onSignIn }: { onSignIn: () => void }) {
+function getUserDisplayName(user: User) {
+  return user.displayName?.trim() || user.email?.split('@')[0] || 'Trackline user'
+}
+
+function getUserInitials(name: string) {
+  return name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'T'
+}
+
+function UserAvatar({ user, size = '' }: { user: User; size?: string }) {
+  const name = getUserDisplayName(user)
+  return <span className={`avatar ${size}`}>{user.photoURL && <img src={user.photoURL} alt="" onError={(event) => { event.currentTarget.hidden = true }} />}{getUserInitials(name)}</span>
+}
+
+function LoadingScreen() {
+  return <div className="auth-loading" role="status"><Logo /><span>Loading your workspace…</span></div>
+}
+
+function AuthScreen({ onSignIn, isSigningIn, error }: { onSignIn: () => void; isSigningIn: boolean; error: string | null }) {
   return (
     <div className="auth-page">
       <div className="auth-visual">
@@ -346,7 +369,8 @@ function AuthScreen({ onSignIn }: { onSignIn: () => void }) {
           <div className="auth-mobile-brand"><Logo /><span>Trackline</span></div>
           <h2>Welcome back</h2>
           <p>Sign in to continue to your application workspace.</p>
-          <button className="google-button" onClick={onSignIn}><span className="google-g">G</span>Continue with Google</button>
+          <button className="google-button" disabled={isSigningIn} onClick={onSignIn}><span className="google-g">G</span>{isSigningIn ? 'Signing in…' : 'Continue with Google'}</button>
+          {error && <p className="auth-error" role="alert">{error}</p>}
           <small>By continuing, you agree to our Terms and Privacy Policy.</small>
         </div>
       </div>
@@ -354,7 +378,8 @@ function AuthScreen({ onSignIn }: { onSignIn: () => void }) {
   )
 }
 
-function Sidebar({ page, setPage, onSignOut }: { page: Page; setPage: (page: Page) => void; onSignOut: () => void }) {
+function Sidebar({ page, setPage, user, onSignOut }: { page: Page; setPage: (page: Page) => void; user: User; onSignOut: () => void }) {
+  const name = getUserDisplayName(user)
   return (
     <aside className="sidebar">
       <div className="brand"><Logo /><span>Trackline</span></div>
@@ -366,17 +391,19 @@ function Sidebar({ page, setPage, onSignOut }: { page: Page; setPage: (page: Pag
         <button className={page === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('settings')}><Icon name="settings" />Settings</button>
       </nav>
       <div className="sidebar-tip"><span><Icon name="sparkle" size={16} />Quick tip</span><p>Keep notes after every conversation while details are fresh.</p></div>
-      <button className="profile-row" onClick={onSignOut}><span className="avatar">AM</span><span><b>Alex Morgan</b><small>alex@example.com</small></span><Icon name="chevron" size={16} /></button>
+      <button className="profile-row" onClick={onSignOut} aria-label="Sign out" title="Sign out"><UserAvatar user={user} /><span><b>{name}</b><small>{user.email || 'Google account'}</small></span><Icon name="chevron" size={16} /></button>
     </aside>
   )
 }
 
-function MobileNav({ page, onClose, onNavigate }: { page: Page; onClose: () => void; onNavigate: (page: Page) => void }) {
+function MobileNav({ page, user, onSignOut, onClose, onNavigate }: { page: Page; user: User; onSignOut: () => void; onClose: () => void; onNavigate: (page: Page) => void }) {
+  const name = getUserDisplayName(user)
   return <div className="mobile-nav-backdrop" onMouseDown={onClose}><aside className="mobile-nav" onMouseDown={(e) => e.stopPropagation()}>
     <div className="mobile-nav-head"><div className="brand"><Logo /><span>Trackline</span></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
     <button className={page === 'board' ? 'nav-item active' : 'nav-item'} onClick={() => onNavigate('board')}><Icon name="board" />Board</button>
     <button className={page === 'archive' ? 'nav-item active' : 'nav-item'} onClick={() => onNavigate('archive')}><Icon name="archive" />Archive</button>
     <button className={page === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => onNavigate('settings')}><Icon name="settings" />Settings</button>
+    <button className="mobile-account" onClick={onSignOut}><UserAvatar user={user} /><span><b>{name}</b><small>{user.email || 'Google account'}</small></span><span className="mobile-sign-out">Sign out</span></button>
   </aside></div>
 }
 
@@ -460,7 +487,7 @@ function Dashboard(props: DashboardProps) {
   return (
     <div className="dashboard">
       <div className="page-header">
-        <div><div className="header-kicker">MONDAY, MAY 20</div><h1>Your applications</h1><p>Keep the momentum going. You have 3 upcoming events this week.</p></div>
+        <div><div className="header-kicker">JOB SEARCH WORKSPACE</div><h1>Your applications</h1><p>Keep the momentum going. Your applications are ready when you are.</p></div>
         <div className="header-actions"><button className="secondary-button" onClick={props.onQuick}><Icon name="link" />Quick add</button><button className="primary-button" onClick={props.onAdd}><Icon name="plus" />Add application</button></div>
       </div>
       <div className="dashboard-grid">
@@ -509,10 +536,7 @@ function Dashboard(props: DashboardProps) {
           {props.dragged !== null && <div className="archive-drop" onDragOver={(e) => e.preventDefault()} onDrop={() => props.onArchive(props.dragged!)}><span><Icon name="archive" /></span><b>Drop to archive</b></div>}
         </section>
         <aside className="widgets">
-          <UpcomingEvents timeZone={props.timeZone} onOpen={(id) => {
-            const app = props.applications.find((item) => item.id === id)
-            if (app) props.onDetails(app)
-          }} />
+          <UpcomingEvents />
           {props.goalsEnabled ? <GoalsWidget target={props.goalTarget} onConfigure={props.onConfigureGoals} /> : <EnableGoals onConfigure={props.onConfigureGoals} />}
         </aside>
       </div>
@@ -608,9 +632,9 @@ function RemoveStageDialog({ stage, onClose, onConfirm }: { stage: string; onClo
   </section></div>
 }
 
-function UpcomingEvents({ timeZone, onOpen }: { timeZone: string; onOpen: (id: number) => void }) {
-  return <section className="widget"><div className="widget-title"><div><span className="widget-icon"><Icon name="calendar" /></span><h3>Upcoming</h3></div><button>View all</button></div>
-    <div className="event-list">{events.map((event, index) => <button className="event-row" onClick={() => onOpen(event.id)} key={event.id}><span className={`event-line ${event.tone}`} /><span className="event-date"><b>{formatEventDay(event.startsAt, timeZone)}</b><small>{formatEventMonth(event.startsAt, timeZone)}</small></span><span className="event-copy"><b>{event.company}</b><small>{event.type}</small><em>{formatEventDate(event.startsAt, timeZone)} · {formatEventTime(event.startsAt, timeZone)}</em></span>{index === 0 && <span className="soon">SOON</span>}</button>)}</div>
+function UpcomingEvents() {
+  return <section className="widget"><div className="widget-title"><div><span className="widget-icon"><Icon name="calendar" /></span><h3>Upcoming</h3></div><span className="widget-status">Not connected</span></div>
+    <div className="widget-empty">Events will appear here when calendar integration is available.</div>
   </section>
 }
 
@@ -619,9 +643,9 @@ function EnableGoals({ onConfigure }: { onConfigure: () => void }) {
 }
 
 function GoalsWidget({ target, onConfigure }: { target: number; onConfigure: () => void }) {
-  const completed = 2
-  const pct = target === 0 ? 100 : Math.min(100, (completed / target) * 100)
-  return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{completed}/{target}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${pct}%` }} /></div><p>{target === 0 ? 'No target today. Keep your own pace.' : completed >= target ? 'Goal complete. Nicely done.' : `${target - completed} more application to reach your goal.`}</p></section>
+  const completed = 0
+  const pct = target === 0 ? 0 : Math.min(100, (completed / target) * 100)
+  return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{completed}/{target}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${pct}%` }} /></div><p>Goal progress tracking is not available yet.</p></section>
 }
 
 function DetailsModal({ app, tab, setTab, onClose, onEvent, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: number, note: { id?: string; title?: string; body: string }) => void; onDeleteNote: (applicationId: number, noteId: string) => void; onDeleteStage: (applicationId: number, entry: StageHistoryEntry) => void }) {
@@ -690,7 +714,7 @@ function EventModal({ app, timeZone, onClose, onSave }: { app: Application; time
   const timeZoneOptions = Array.from(new Set([timeZone, detectBrowserTimeZone(), ...commonTimeZones]))
   return <div className="modal-backdrop center" onMouseDown={onClose}><section className="dialog" onMouseDown={(e) => e.stopPropagation()}>
     <div className="dialog-header"><div><h2>Create calendar event</h2><p>For {app.company} · {app.role}</p></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
-    <div className="calendar-connected"><span className="google-calendar-icon"><Icon name="calendar" /></span><div><b>Google Calendar</b><small>Connected as alex@example.com</small></div><span className="connected"><Icon name="check" size={13} />Connected</span></div>
+    <div className="calendar-connected"><span className="google-calendar-icon"><Icon name="calendar" /></span><div><b>Google Calendar</b><small>Calendar integration is not configured.</small></div><span className="not-connected">Not connected</span></div>
     <div className="form-grid"><label className="full">Event type<select value={type} onChange={(e) => setType(e.target.value)}><option>Interview</option><option>Skills Assessment</option><option>Follow-up</option><option>Other</option></select></label><label className="full">Event title<input value={`${type} · ${app.company}`} readOnly /></label><label>{type === 'Skills Assessment' ? 'Deadline date' : 'Date'}<input type="date" defaultValue="2026-11-05" /></label><label>{type === 'Skills Assessment' ? 'Cutoff time' : 'Start time'}<input type="time" defaultValue="13:30" /></label>{type !== 'Skills Assessment' && <label>Duration<select><option>30 minutes</option><option>45 minutes</option><option>1 hour</option><option>1.5 hours</option></select></label>}<label>Time zone<select value={eventTimeZone} onChange={(event) => setEventTimeZone(event.target.value)}>{timeZoneOptions.map((zone) => <option key={zone} value={zone}>{timeZoneLabel(zone)}</option>)}</select></label><label className="full">Reminder<select><option>30 minutes before</option><option>1 hour before</option><option>1 day before</option><option>No reminder</option></select></label></div>
     <div className="dialog-footer"><button className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" onClick={onSave}><Icon name="calendar" />Add to Google Calendar</button></div>
   </section></div>
@@ -722,8 +746,8 @@ function Archive({ items, selection, setSelection, onRestore, onDelete }: { item
   </div>
 }
 
-function Settings({ goalsEnabled, goalTarget, timeZone, onSaveGoals, onSaveTimeZone, notify }: { goalsEnabled: boolean; goalTarget: number; timeZone: string; onSaveGoals: (enabled: boolean, target: number) => void; onSaveTimeZone: (timeZone: string) => void; notify: (message: string) => void }) {
-  const [connected, setConnected] = useState(true)
+function Settings({ user, applications, goalsEnabled, goalTarget, timeZone, onSaveGoals, onSaveTimeZone, notify }: { user: User; applications: Application[]; goalsEnabled: boolean; goalTarget: number; timeZone: string; onSaveGoals: (enabled: boolean, target: number) => void; onSaveTimeZone: (timeZone: string) => void; notify: (message: string) => void }) {
+  const [connected, setConnected] = useState(false)
   const [dark, setDark] = useState(false)
   const [draftGoalsEnabled, setDraftGoalsEnabled] = useState(goalsEnabled)
   const [draftGoalTarget, setDraftGoalTarget] = useState(goalTarget)
@@ -737,10 +761,10 @@ function Settings({ goalsEnabled, goalTarget, timeZone, onSaveGoals, onSaveTimeZ
   return <div className="content-page settings-page"><div className="page-header"><div><div className="header-kicker">ACCOUNT</div><h1>Settings</h1><p>Manage your preferences and connected services.</p></div><button className="primary-button" onClick={saveSettings}>Save changes</button></div>
     <div className="settings-layout"><nav className="settings-nav"><a href="#profile" className="active"><Icon name="user" />Profile</a><a href="#calendar"><Icon name="calendar" />Calendar</a><a href="#goals"><Icon name="goal" />Daily goals</a><a href="#stages"><Icon name="board" />Hiring stages</a><a href="#appearance"><Icon name="settings" />Appearance</a></nav>
       <div className="settings-content">
-        <section className="settings-card" id="profile"><div className="settings-card-title"><h2>Profile</h2><p>Your personal details and regional preferences.</p></div><div className="profile-setting"><span className="avatar large-avatar">AM</span><div><b>Profile photo</b><small>JPG or PNG. Maximum 2 MB.</small><button>Change photo</button></div></div><div className="form-grid"><label>Display name<input defaultValue="Alex Morgan" /></label><label>Email address<input defaultValue="alex@example.com" disabled /></label><label className="full">Time zone<select value={draftTimeZone} onChange={(event) => setDraftTimeZone(event.target.value)}>{timeZoneOptions.map((zone) => <option key={zone} value={zone}>{timeZoneLabel(zone)}{zone === detectBrowserTimeZone() ? ' (Local)' : ''}</option>)}</select></label></div></section>
-        <section className="settings-card" id="calendar"><div className="settings-card-title"><h2>Google Calendar</h2><p>Create interview and assessment events without re-entering job details.</p></div><div className="connection-row"><span className="google-calendar-icon"><Icon name="calendar" /></span><div><b>{connected ? 'Google Calendar connected' : 'Connect Google Calendar'}</b><small>{connected ? 'alex@example.com · Last synced just now' : 'Add events to your calendar directly from an application.'}</small></div><button className={connected ? 'secondary-button' : 'primary-button'} onClick={() => setConnected(!connected)}>{connected ? 'Disconnect' : 'Connect'}</button></div></section>
+        <section className="settings-card" id="profile"><div className="settings-card-title"><h2>Profile</h2><p>Your Google account details and regional preferences.</p></div><div className="profile-setting"><UserAvatar user={user} size="large-avatar" /><div><b>{getUserDisplayName(user)}</b><small>Profile photo from your Google account</small></div></div><div className="form-grid"><label>Display name<input value={getUserDisplayName(user)} readOnly /></label><label>Email address<input value={user.email || 'No email available'} readOnly /></label><label className="full">Time zone<select value={draftTimeZone} onChange={(event) => setDraftTimeZone(event.target.value)}>{timeZoneOptions.map((zone) => <option key={zone} value={zone}>{timeZoneLabel(zone)}{zone === detectBrowserTimeZone() ? ' (Local)' : ''}</option>)}</select></label></div></section>
+        <section className="settings-card" id="calendar"><div className="settings-card-title"><h2>Google Calendar</h2><p>Calendar integration is not configured in this prototype.</p></div><div className="connection-row"><span className="google-calendar-icon"><Icon name="calendar" /></span><div><b>{connected ? 'Calendar connection demo enabled' : 'Calendar not connected'}</b><small>This control does not connect or synchronize a Google Calendar.</small></div><button className={connected ? 'secondary-button' : 'primary-button'} onClick={() => setConnected(!connected)}>{connected ? 'Reset demo' : 'Demo control'}</button></div></section>
         <section className="settings-card" id="goals" tabIndex={-1}><div className="setting-toggle-row"><div><h2>Daily application goal</h2><p>Set a gentle daily target. You can change or disable it anytime.</p></div><Toggle checked={draftGoalsEnabled} onChange={setDraftGoalsEnabled} /></div>{draftGoalsEnabled && <div className="goal-setting"><label>Daily target<input type="number" min="0" max="20" value={draftGoalTarget} onChange={(e) => setDraftGoalTarget(Math.max(0, Number(e.target.value)))} /></label><p>Set to 0 for no target while keeping goal insights visible.</p></div>}</section>
-        <section className="settings-card" id="stages"><div className="settings-card-title row"><div><h2>Hiring stages</h2><p>Drag to reorder stages or rename them to match your process.</p></div><button className="secondary-button"><Icon name="plus" />Add stage</button></div><div className="stage-settings">{stages.map((stage) => <div key={stage}><span className="drag-handle">⠿</span><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><b>{stage}</b><small>{seedApplications.filter((app) => app.stage === stage).length} applications</small><button className="icon-button"><Icon name="dots" /></button></div>)}</div></section>
+        <section className="settings-card" id="stages"><div className="settings-card-title row"><div><h2>Hiring stages</h2><p>Drag to reorder stages or rename them to match your process.</p></div><button className="secondary-button"><Icon name="plus" />Add stage</button></div><div className="stage-settings">{stages.map((stage) => <div key={stage}><span className="drag-handle">⠿</span><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><b>{stage}</b><small>{applications.filter((app) => app.stage === stage).length} applications</small><button className="icon-button"><Icon name="dots" /></button></div>)}</div></section>
         <section className="settings-card" id="appearance"><div className="setting-toggle-row"><div><h2>Dark mode</h2><p>Use a darker interface in low-light environments.</p></div><Toggle checked={dark} onChange={setDark} /></div><div className="appearance-note">Dark mode is shown as a prototype preference and will be available in a future update.</div></section>
       </div>
     </div>

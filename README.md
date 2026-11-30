@@ -39,6 +39,9 @@ The project is designed for students, recent graduates, career changers, and oth
 
 ### Implemented application features
 
+- **Google authentication** — Firebase Authentication supports Google sign-in and account creation, persists sessions across browser restarts, and protects authenticated views.
+- **Account-aware profile** — The sidebar, mobile navigation, and profile settings display the signed-in Google account's name, email, and photo when available.
+- **Per-account browser data** — Applications and preferences are stored under keys scoped to the authenticated Firebase UID. New accounts start with an empty board.
 - **Kanban application board** — Applications are grouped by hiring stage, including Interested, Applied, Phone Screen, Assessment, Interview, Final Interview, and Offer.
 - **Application creation** — Users can add an application manually with company, role, location, employment type, stage, and related fields.
 - **Application details** — Application cards open a detail drawer with overview, notes, timeline, and events views.
@@ -65,13 +68,12 @@ The project is designed for students, recent graduates, career changers, and oth
 
 The following interactions are user-interface demonstrations rather than integrations with external services or complete management features:
 
-- The authentication screen is a local UI state. The Google sign-in button only sets the application as signed in; no credentials or authentication provider are used.
 - Google Calendar controls and event creation are simulated. They do not create real calendar events.
 - Quick Add validates a URL and simulates a one-second import, then presents fixed demonstration application data.
-- The Daily Goal widget uses a fixed completion count of `2`; it does not derive progress from applications created during the current day.
-- The upcoming-event list uses fixed prototype dates and does not update from user-created events.
+- Daily Goal progress is not currently calculated from applications created during the current day.
+- The upcoming-event list is a neutral disconnected state; it does not update from user-created events.
 - Application overview editing, job-posting links, and the “show full description” controls are currently presentational rather than fully editable or external-link features.
-- The profile photo, Google Calendar connection toggle, dark appearance toggle, hiring-stage reorder/rename/add controls, and settings profile fields may be UI demonstrations and do not all persist application behavior.
+- Google Calendar, dark appearance, and hiring-stage reorder/rename/add controls are demonstrations rather than working integrations or saved preferences.
 - The archive collection persists only for the current React session. Archived applications are not saved to localStorage and do not remain in the Archive page after a reload.
 
 ## Technology Stack
@@ -84,10 +86,11 @@ The following interactions are user-interface demonstrations rather than integra
 | Vite 8              | Development server and production bundling                                      |
 | Tailwind CSS 4      | Tailwind theme and utility integration                                          |
 | `@tailwindcss/vite` | Tailwind CSS 4 Vite integration                                                 |
+| Firebase            | Firebase Authentication with Google sign-in                                    |
 | Custom CSS          | Primary visual implementation, layout, responsive states, and component styling |
 | Oxlint              | JavaScript and React linting                                                    |
 
-No frontend UI framework, database, backend API, Firebase package, or authentication library is currently installed.
+No database, backend API, or frontend UI framework is used. Firebase is currently used only for Authentication; Cloud Firestore is not configured.
 
 ## Getting Started
 
@@ -104,9 +107,32 @@ The repository does not currently pin a Node.js version or define an npm `engine
 git clone <repository-url>
 cd final-project
 npm install
+cp .env.example .env.local
 ```
 
 Replace `<repository-url>` with the repository's GitHub or source-control URL.
+
+### Configure Firebase Authentication
+
+1. Create a Firebase project in the [Firebase Console](https://console.firebase.google.com/).
+2. In **Project settings**, register a **Web app** and copy its Firebase web configuration. These values identify the Firebase project; do not use Admin SDK credentials or service-account private keys in the browser app.
+3. In **Authentication → Sign-in method**, enable **Google** and choose the project support email.
+4. In **Authentication → Settings → Authorized domains**, ensure `localhost` and the domain used for deployment are listed.
+5. Add the web app configuration values to `.env.local`, created from `.env.example`:
+
+   ```dotenv
+   VITE_FIREBASE_API_KEY=
+   VITE_FIREBASE_AUTH_DOMAIN=
+   VITE_FIREBASE_PROJECT_ID=
+   VITE_FIREBASE_STORAGE_BUCKET=
+   VITE_FIREBASE_MESSAGING_SENDER_ID=
+   VITE_FIREBASE_APP_ID=
+   ```
+
+   Fill in the values from the Firebase web app configuration. `.env.local` is ignored by Git; `.env.example` contains variable names only.
+6. Restart the Vite development server after changing environment variables.
+
+Firebase Authentication uses browser-local persistence, so users remain signed in across refreshes and browser restarts until they sign out. The app waits for Firebase to resolve the saved session before showing either the landing screen or authenticated workspace.
 
 ### Start the development server
 
@@ -150,6 +176,11 @@ final-project/
 │   ├── favicon.svg
 │   └── icons.svg
 ├── src/
+│   ├── contexts/
+│   │   ├── AuthContext.tsx
+│   │   └── auth-context.ts
+│   ├── lib/
+│   │   └── firebase.ts
 │   ├── assets/
 │   │   ├── hero.png
 │   │   ├── react.svg
@@ -160,6 +191,7 @@ final-project/
 │   │   ├── prototype.ts
 │   │   └── timezones.ts
 │   ├── hooks/
+│   │   ├── useAuth.ts
 │   │   ├── useDismissibleMenu.ts
 │   │   └── useSingleColumnBoard.ts
 │   ├── types/
@@ -183,6 +215,8 @@ final-project/
 ### Main directories
 
 - `src/App.tsx` — Application state, navigation, dashboard composition, dialogs, drawers, archive, and settings behaviors.
+- `src/contexts/AuthContext.tsx` and `src/hooks/useAuth.ts` — Firebase auth state, Google sign-in, and sign-out.
+- `src/lib/firebase.ts` — Validates Vite environment configuration and initializes the Firebase app and Authentication instance.
 - `src/components/` — Shared reusable presentation components. It currently contains the icon component.
 - `src/data/` — Seed applications and common time-zone values.
 - `src/hooks/` — Reusable hooks for menu dismissal and mobile board behavior.
@@ -207,15 +241,16 @@ Most application-specific UI remains consolidated in `src/App.tsx`. Supporting t
 
 ## Data Management and Persistence
 
-Trackline currently uses React state and browser `localStorage`; it does not use a backend or external database.
+Trackline uses Firebase Authentication for identity and browser `localStorage` for application data and preferences; it does not use a backend or external database.
 
-- Applications are initialized from local prototype seed data or from the `trackline-applications` localStorage key.
-- Goals are stored under `trackline-goals`.
-- The selected time zone is stored under `trackline-time-zone`.
+- Applications are stored under `trackline:<Firebase UID>:applications`.
+- Goals are stored under `trackline:<Firebase UID>:goals`.
+- The selected time zone is stored under `trackline:<Firebase UID>:time-zone`.
 - Application changes, including stage history and notes, are written to localStorage through React effects.
-- Archived applications are kept in React state only for the current session. They are not included in the application localStorage write and are lost on reload.
+- A new account starts with an empty board. Existing unscoped prototype data is left untouched and is not imported into an account.
+- Archived applications are kept in memory for the current signed-in session only. They are not included in the application localStorage write and are lost on reload.
 - `localStorage` failures fall back to in-memory application behavior where the code includes storage guards.
-- There is no user account database, cloud synchronization, Firebase integration, or API-backed data source.
+- Firebase Authentication identifies users but does not synchronize applications or preferences across devices. Cloud Firestore, server-enforced data access, and cross-device synchronization are not implemented.
 
 Because data is browser-local, applications and preferences are not synchronized across devices or browser profiles. Clearing site data removes persisted application, goal, and time-zone values.
 
@@ -232,13 +267,13 @@ The interface uses desktop, tablet, and mobile CSS breakpoints:
 
 ## Development Status
 
-Trackline is an active university final-project implementation and is currently at the functional prototype stage. The core board, application, note, timeline, archive, and local preference interfaces are implemented. Several settings and integration surfaces are intentionally demonstration-only.
+Trackline is an active university final-project implementation. Google authentication and the core board, application, note, timeline, archive, and local preference interfaces are implemented. Several settings and integration surfaces are intentionally demonstration-only.
 
-The project should be considered a locally usable application prototype, not a production authentication or cloud-backed service.
+Application data remains browser-local and is not backed up or synchronized. The Firebase setup must be completed for the current deployment domain before Google sign-in can be used.
 
 ## Roadmap
 
-- [ ] Add real authentication and Google sign-in.
+- [x] Add real authentication and Google sign-in.
 - [ ] Persist applications and archived items in a cloud database.
 - [ ] Implement real Google Calendar event creation and synchronization.
 - [ ] Replace simulated URL import with reviewed job-posting data extraction.

@@ -8,12 +8,13 @@ import {
   normalizeUserPreferences,
 } from '../src/utils/userSettings.mjs'
 
-test('preferences default to disabled goals, target three, and automatic time zone', () => {
+test('preferences default to disabled goals, target three, automatic time zone, and detailed cards', () => {
   assert.deepEqual(DEFAULT_USER_PREFERENCES, {
     goalsEnabled: false,
     dailyApplicationGoal: 3,
     timeZoneMode: 'automatic',
     timeZone: null,
+    cardView: 'detailed',
   })
 })
 
@@ -31,17 +32,21 @@ test('saved values are preserved while missing or invalid fields use safe defaul
     dailyApplicationGoal: 5,
     timeZoneMode: 'manual',
     timeZone: 'America/Indiana/Indianapolis',
+    cardView: 'detailed',
   }), {
     goalsEnabled: false,
     dailyApplicationGoal: 5,
     timeZoneMode: 'manual',
     timeZone: 'America/Indiana/Indianapolis',
+    cardView: 'detailed',
   })
 
   assert.deepEqual(normalizeUserPreferences({ dailyApplicationGoal: 8 }), {
     ...DEFAULT_USER_PREFERENCES,
     dailyApplicationGoal: 8,
   })
+  assert.equal(normalizeUserPreferences({ cardView: 'compact' }).cardView, 'compact')
+  assert.equal(normalizeUserPreferences({ cardView: 'unsupported' }).cardView, 'detailed')
   assert.deepEqual(normalizeUserPreferences({
     goalsEnabled: true,
     dailyApplicationGoal: 0,
@@ -52,6 +57,7 @@ test('saved values are preserved while missing or invalid fields use safe defaul
     dailyApplicationGoal: 3,
     timeZoneMode: 'automatic',
     timeZone: null,
+    cardView: 'detailed',
   })
 })
 
@@ -73,4 +79,8 @@ test('automatic and manual time zone preferences must be consistent', () => {
     timeZoneMode: 'manual',
     timeZone: 'Europe/London',
   }), true)
+  assert.equal(isValidUserPreferences({
+    ...DEFAULT_USER_PREFERENCES,
+    cardView: 'unsupported',
+  }), false)
 })

@@ -14,6 +14,7 @@ export type IconName =
   | 'inbox'
   | 'link'
   | 'logout'
+  | 'mapPin'
   | 'menu'
   | 'note'
   | 'plus'

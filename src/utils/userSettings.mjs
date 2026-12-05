@@ -3,6 +3,7 @@ export const DEFAULT_USER_PREFERENCES = Object.freeze({
   dailyApplicationGoal: 3,
   timeZoneMode: 'automatic',
   timeZone: null,
+  cardView: 'detailed',
 })
 
 export function isValidDailyApplicationGoal(value) {
@@ -24,6 +25,7 @@ export function isValidUserPreferences(value) {
   if (!value || typeof value !== 'object') return false
   if (typeof value.goalsEnabled !== 'boolean') return false
   if (!isValidDailyApplicationGoal(value.dailyApplicationGoal)) return false
+  if (value.cardView !== 'detailed' && value.cardView !== 'compact') return false
 
   if (value.timeZoneMode === 'automatic') return value.timeZone === null
   return value.timeZoneMode === 'manual' && isValidIanaTimeZone(value.timeZone)
@@ -42,5 +44,6 @@ export function normalizeUserPreferences(value) {
       : DEFAULT_USER_PREFERENCES.dailyApplicationGoal,
     timeZoneMode: manualTimeZoneIsValid ? 'manual' : 'automatic',
     timeZone: manualTimeZoneIsValid ? data.timeZone : null,
+    cardView: data.cardView === 'compact' ? 'compact' : DEFAULT_USER_PREFERENCES.cardView,
   }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SetStateAction } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SetStateAction } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './components/Icon'
 import { BoardManagementDialogs, type BoardManagementRequest } from './components/BoardManagementDialogs'
@@ -14,7 +14,7 @@ import { useUserSettings } from './hooks/useUserSettings'
 import { useCurrentCalendarDate } from './hooks/useCurrentCalendarDate'
 import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } from './types/application'
 import type { BoardConfiguration, BoardColumn, HiringStage } from './types/board'
-import type { UserPreferencesSnapshot, UserPreferencesUpdate } from './types/userSettings'
+import type { CardView, UserPreferencesSnapshot, UserPreferencesUpdate } from './types/userSettings'
 import type { User } from 'firebase/auth'
 import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
 import { getNotes, getStageHistory } from './utils/applications'
@@ -101,10 +101,17 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [hiddenStageIds, setHiddenStageIds] = useState<Set<string>>(new Set())
   const [mobileNav, setMobileNav] = useState(false)
   const preferences = userSettingsStore.preferences
+  const [optimisticCardView, setOptimisticCardView] = useState<CardView | null>(null)
+  const cardViewWriteQueue = useRef<Promise<void>>(Promise.resolve())
+  const cardViewWriteVersion = useRef(0)
   const goalsEnabled = preferences?.goalsEnabled ?? DEFAULT_USER_PREFERENCES.goalsEnabled
   const goalTarget = preferences?.dailyApplicationGoal ?? DEFAULT_USER_PREFERENCES.dailyApplicationGoal
   const timeZoneMode = preferences?.timeZoneMode ?? DEFAULT_USER_PREFERENCES.timeZoneMode
   const manualTimeZone = preferences?.timeZone ?? null
+  const cardView = optimisticCardView ?? preferences?.cardView ?? DEFAULT_USER_PREFERENCES.cardView
+  const cardViewRef = useRef<CardView>(cardView)
+  const lastAcknowledgedCardView = useRef<CardView>(cardView)
+  const cardViewSettledVersion = useRef(0)
   const timeZone = timeZoneMode === 'manual' && manualTimeZone ? manualTimeZone : detectBrowserTimeZone()
   const today = useCurrentCalendarDate(timeZone)
   const goalProgress = useMemo(
@@ -116,6 +123,18 @@ function AuthenticatedApp({ user }: { user: User }) {
     : userSettingsStore.error || !preferences
       ? 'unavailable'
       : 'ready'
+
+  useLayoutEffect(() => {
+    if (optimisticCardView
+      && preferences?.cardView === optimisticCardView
+      && cardViewSettledVersion.current === cardViewWriteVersion.current) {
+      setOptimisticCardView(null)
+    } else if (!optimisticCardView && cardViewSettledVersion.current === cardViewWriteVersion.current) {
+      const savedCardView = preferences?.cardView ?? DEFAULT_USER_PREFERENCES.cardView
+      cardViewRef.current = savedCardView
+      lastAcknowledgedCardView.current = savedCardView
+    }
+  }, [optimisticCardView, preferences?.cardView])
   const [addStage, setAddStage] = useState('interested')
   const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
@@ -205,6 +224,28 @@ function AuthenticatedApp({ user }: { user: User }) {
       notify(getUserSettingsErrorMessage(error), null, true)
       return false
     }
+  }
+
+  const changeCardView = (nextView: CardView) => {
+    if (cardViewRef.current === nextView) return
+    cardViewRef.current = nextView
+    setOptimisticCardView(nextView)
+    const requestVersion = ++cardViewWriteVersion.current
+    const write = cardViewWriteQueue.current.then(() => userSettingsStore.save({ cardView: nextView }))
+    cardViewWriteQueue.current = write.then(() => undefined, () => undefined)
+    void write.then(() => {
+      lastAcknowledgedCardView.current = nextView
+      if (requestVersion === cardViewWriteVersion.current) {
+        cardViewSettledVersion.current = requestVersion
+        if (userSettingsStore.preferences?.cardView === nextView) setOptimisticCardView(null)
+      }
+    }, (error: unknown) => {
+      if (requestVersion !== cardViewWriteVersion.current) return
+      cardViewSettledVersion.current = requestVersion
+      cardViewRef.current = lastAcknowledgedCardView.current
+      setOptimisticCardView(lastAcknowledgedCardView.current)
+      notify(getUserSettingsErrorMessage(error), null, true)
+    })
   }
 
   const openDetails = (app: Application) => {
@@ -585,6 +626,8 @@ function AuthenticatedApp({ user }: { user: User }) {
             applications={filtered}
             stageOptions={availableStages}
             configuration={configuration}
+            cardView={cardView}
+            onCardViewChange={changeCardView}
             hiddenStageIds={visibleHiddenStageIds}
             setHiddenStageIds={setHiddenStageIds}
             timeZone={timeZone}
@@ -1048,6 +1091,7 @@ function LogoutConfirmationDialog({ pending, error, onClose, onConfirm }: {
 
 type DashboardProps = {
   applications: Application[]; stageOptions: HiringStage[]; configuration: BoardConfiguration
+  cardView: CardView; onCardViewChange: (view: CardView) => void
   hiddenStageIds: Set<string>; setHiddenStageIds: Dispatch<SetStateAction<Set<string>>>
   timeZone: string; query: string; setQuery: (v: string) => void
   filterOpen: boolean; setFilterOpen: (v: boolean) => void; filterStage: string; setFilterStage: (v: string) => void
@@ -1165,6 +1209,14 @@ function Dashboard(props: DashboardProps) {
             {boardMenuOpen && <div className="card-menu board-options-menu" role="menu" ref={boardMenuRef}>
               <button role="menuitem" onClick={() => { setBoardMenuOpen(false); props.onBoardManagement({ type: 'add-column' }) }}><Icon name="plus" />Add column</button>
               <button role="menuitem" onClick={() => { setBoardMenuOpen(false); props.onBoardManagement({ type: 'manage-columns' }) }}><Icon name="board" />Manage columns</button>
+              <div className="card-menu-separator" role="separator" />
+              <div className="card-view-menu-heading">Card view</div>
+              <button role="menuitemradio" aria-checked={props.cardView === 'detailed'} onClick={() => { setBoardMenuOpen(false); props.onCardViewChange('detailed') }}>
+                <Icon name="board" />Detailed{props.cardView === 'detailed' && <span className="card-view-check"><Icon name="check" size={14} /></span>}
+              </button>
+              <button role="menuitemradio" aria-checked={props.cardView === 'compact'} onClick={() => { setBoardMenuOpen(false); props.onCardViewChange('compact') }}>
+                <Icon name="menu" />Compact{props.cardView === 'compact' && <span className="card-view-check"><Icon name="check" size={14} /></span>}
+              </button>
             </div>}
           </div>
           {singleColumn ? (
@@ -1218,6 +1270,8 @@ function Dashboard(props: DashboardProps) {
                   stages={stages}
                   visibleStageIds={visibleIds}
                   items={columnItems}
+                  cardView={props.cardView}
+                  onCardViewChange={props.onCardViewChange}
                   stageCounts={stageCounts}
                   hiddenCount={hiddenCount}
                   mobile={singleColumn}
@@ -1275,12 +1329,14 @@ function getColumnHeadingForBoard(configuration: BoardConfiguration, column: Boa
   return visible.length === 1 ? visible[0].name : `Stage ${column.order + 1}`
 }
 
-function KanbanColumn({ column, configuration, stages, visibleStageIds, items, stageCounts, hiddenCount, mobile, timeZone, onAdd, onDetails, onRequestMove, onChooseMoveColumn, onArchive, setDragged, onVisibilityChange, onBoardManagement }: {
+function KanbanColumn({ column, configuration, stages, visibleStageIds, items, cardView, onCardViewChange, stageCounts, hiddenCount, mobile, timeZone, onAdd, onDetails, onRequestMove, onChooseMoveColumn, onArchive, setDragged, onVisibilityChange, onBoardManagement }: {
   column: BoardColumn
   configuration: BoardConfiguration
   stages: HiringStage[]
   visibleStageIds: Set<string>
   items: Application[]
+  cardView: CardView
+  onCardViewChange: (view: CardView) => void
   stageCounts: Record<string, number>
   hiddenCount: number
   mobile: boolean
@@ -1339,18 +1395,53 @@ function KanbanColumn({ column, configuration, stages, visibleStageIds, items, s
       </div>
       {hiddenCount > 0 && <div className="hidden-applications-note">{hiddenCount} {hiddenCount === 1 ? 'application' : 'applications'} hidden by stage filters</div>}
       <div className="column-body">
-        {items.map((app) => <article className="application-card" key={app.id} draggable={!mobile} onDragStart={(e) => { e.dataTransfer.setData('appId', String(app.id)); setDragged(app.id) }} onDragEnd={() => setDragged(null)} onClick={() => onDetails(app)}>
-          <div className="card-top"><span className={`company-logo ${app.tone}`}>{app.logo}</span><button ref={menu === app.id ? cardMenuTriggerRef : null} className="context-menu-trigger" onClick={(e) => { e.stopPropagation(); setMenu(menu === app.id ? null : app.id) }} aria-label="Application menu" aria-expanded={menu === app.id}><Icon name="dots" size={17} /></button>
+        {items.map((app) => {
+          const stage = configuration.stagesById[app.stageId]
+          const stageName = stage?.name || app.stage
+          const stageStyle = getStageColorStyle(stage?.color || 'slate')
+          return <article className={`application-card ${cardView === 'compact' ? 'compact' : 'detailed'}`} key={app.id} draggable={!mobile} onDragStart={(e) => {
+            if (e.currentTarget.dataset.dragDisabled === 'true') {
+              e.preventDefault()
+              return
+            }
+            e.dataTransfer.setData('appId', String(app.id))
+            setDragged(app.id)
+          }} onDragEnd={(e) => { delete e.currentTarget.dataset.dragDisabled; setDragged(null) }} onClick={() => onDetails(app)}>
+          <div className="card-top">
+            <button
+              className={`stage-tag stage-view-toggle ${cardView === 'compact' ? 'compact-stage-indicator' : ''}`}
+              style={cardView === 'detailed' ? { color: stageStyle.color, backgroundColor: stageStyle.background } : undefined}
+              title={`${stageName} · Switch to ${cardView === 'detailed' ? 'compact' : 'detailed'} view`}
+              aria-label={`${stageName} · Switch to ${cardView === 'detailed' ? 'compact' : 'detailed'} view`}
+              onPointerDown={(event) => {
+                event.stopPropagation()
+                event.currentTarget.setPointerCapture(event.pointerId)
+                event.currentTarget.closest('.application-card')?.setAttribute('data-drag-disabled', 'true')
+              }}
+              onPointerUp={(event) => event.currentTarget.closest('.application-card')?.removeAttribute('data-drag-disabled')}
+              onPointerCancel={(event) => event.currentTarget.closest('.application-card')?.removeAttribute('data-drag-disabled')}
+              onClick={(event) => {
+                event.stopPropagation()
+                event.currentTarget.closest('.application-card')?.removeAttribute('data-drag-disabled')
+                onCardViewChange(cardView === 'detailed' ? 'compact' : 'detailed')
+              }}
+            >
+              {cardView === 'detailed' ? stageName : <span aria-hidden="true" style={{ backgroundColor: stageStyle.color }} />}
+            </button>
+            <button ref={menu === app.id ? cardMenuTriggerRef : null} className="context-menu-trigger" onClick={(e) => { e.stopPropagation(); setMenu(menu === app.id ? null : app.id) }} aria-label="Application menu" aria-expanded={menu === app.id}><Icon name="dots" size={17} /></button>
             {menu === app.id && <div className="card-menu" ref={cardMenuRef}>
               <button onClick={(e) => { e.stopPropagation(); onDetails(app); setMenu(null) }}><Icon name="edit" />View details</button>
               <button onClick={(e) => { e.stopPropagation(); onRequestMove(app); setMenu(null) }}><Icon name="arrow" />Move to…</button>
               <button className="danger-text" onClick={(e) => { e.stopPropagation(); void onArchive(app.id); setMenu(null) }}><Icon name="archive" />Archive</button>
             </div>}
           </div>
-          <h4>{app.company}</h4><p>{app.role}</p><span className="stage-tag" style={{ color: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').color, backgroundColor: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').background }}>{configuration.stagesById[app.stageId]?.name || app.stage}</span><div className="location">{app.location}</div>
-          <div className={app.deadlineAt ? 'deadline' : 'deadline deadline-empty'}>{app.deadlineAt && <><Icon name="clock" size={13} />{formatTimestamp(app.deadlineAt, timeZone)}</>}</div>
-          <div className="card-footer">{app.date ? <span>Applied {app.date}</span> : <span className="muted">Not applied</span>} {app.notes > 0 && <span><Icon name="note" size={13} />{app.notes}</span>}</div>
-        </article>)}
+          <div className="application-identity"><h4>{app.company}</h4><p>{app.role}</p></div>
+          {(app.location || app.deadlineAt) && <div className="application-metadata">
+            {app.location && <div className="location"><Icon name="mapPin" size={12} /><span>{app.location}</span></div>}
+            {app.deadlineAt && <div className="deadline"><Icon name="clock" size={13} />{formatTimestamp(app.deadlineAt, timeZone)}</div>}
+          </div>}
+          <div className="card-footer"><span>{app.date ? `Applied ${app.date}` : 'Not applied'}</span><span className="card-note-count"><Icon name="note" size={13} />{app.notes}</span></div>
+        </article>})}
         {mobile && items.length === 0 && <div className="empty-column"><span><Icon name="inbox" /></span><b>No applications in this column yet.</b><p>Add an opportunity when you're ready.</p></div>}
         <button className="column-add" onClick={() => onAdd(visibleStages[0]?.id || stages[0].id)}><Icon name="plus" size={16} />Add application</button>
       </div>

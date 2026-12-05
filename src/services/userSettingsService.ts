@@ -114,7 +114,7 @@ function validateUpdate(update: UserPreferencesUpdate): void {
     throw new UserSettingsError('invalid-preferences', 'The preferences could not be saved because their data is invalid.')
   }
 
-  const allowedFields = new Set(['goalsEnabled', 'dailyApplicationGoal', 'timeZoneMode', 'timeZone'])
+  const allowedFields = new Set(['goalsEnabled', 'dailyApplicationGoal', 'timeZoneMode', 'timeZone', 'cardView'])
   for (const [field, value] of Object.entries(update)) {
     if (!allowedFields.has(field) || value === undefined) {
       throw new UserSettingsError('invalid-preferences', 'The preferences could not be saved because their data is invalid.')
@@ -130,6 +130,9 @@ function validateUpdate(update: UserPreferencesUpdate): void {
   }
   if (update.timeZoneMode !== undefined && update.timeZoneMode !== 'automatic' && update.timeZoneMode !== 'manual') {
     throw new UserSettingsError('invalid-preferences', 'Choose automatic or manual time zone mode.')
+  }
+  if (update.cardView !== undefined && update.cardView !== 'detailed' && update.cardView !== 'compact') {
+    throw new UserSettingsError('invalid-preferences', 'Choose detailed or compact application cards.')
   }
   if (update.timeZone !== undefined
     && update.timeZone !== null
@@ -176,6 +179,9 @@ export async function updateUserPreferences(uid: string, update: UserPreferences
     }
     if (!Object.hasOwn(raw, 'timeZone') || raw.timeZone !== current.timeZone || next.timeZone !== current.timeZone) {
       patch.timeZone = next.timeZone
+    }
+    if (!Object.hasOwn(raw, 'cardView') || raw.cardView !== current.cardView || next.cardView !== current.cardView) {
+      patch.cardView = next.cardView
     }
     if (Object.keys(patch).length === 0) return
 

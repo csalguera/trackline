@@ -132,6 +132,16 @@ test('owners can create, read, and update preferences without changing creation 
     || !timezoneUpdated.createdAt.isEqual(created.createdAt)) {
     throw new Error('The manual time zone preference was not saved atomically.')
   }
+  await assertSucceeds(updateDoc(preferences, {
+    cardView: 'compact',
+    updatedAt: serverTimestamp(),
+  }))
+  const cardViewUpdated = (await getDoc(preferences)).data()
+  if (cardViewUpdated.cardView !== 'compact'
+    || cardViewUpdated.dailyApplicationGoal !== 5
+    || cardViewUpdated.timeZone !== 'America/Indiana/Indianapolis') {
+    throw new Error('Updating the card view changed unrelated preference values.')
+  }
   await assertFails(deleteDoc(preferences))
   await assertFails(setDoc(doc(alice, settingsPath('alice', 'other')), userSettingsData()))
 })
@@ -223,6 +233,7 @@ test('preference rules reject invalid values, unsupported fields, and client tim
     timeZone: null,
   })))
   await assertFails(setDoc(preferences, userSettingsData({ timeZoneMode: 'fixed-offset' })))
+  await assertFails(setDoc(preferences, userSettingsData({ cardView: 'minimal' })))
   await assertFails(setDoc(preferences, userSettingsData({
     timeZoneMode: 'manual',
     timeZone: 'x'.repeat(101),

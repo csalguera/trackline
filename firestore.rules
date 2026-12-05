@@ -206,7 +206,7 @@ service cloud.firestore {
 
     function validUserPreferences(data) {
       return data.keys().hasOnly([
-          'goalsEnabled', 'dailyApplicationGoal', 'timeZoneMode', 'timeZone',
+          'goalsEnabled', 'dailyApplicationGoal', 'timeZoneMode', 'timeZone', 'cardView',
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasAll([
@@ -218,6 +218,7 @@ service cloud.firestore {
         && data.dailyApplicationGoal >= 1
         && data.dailyApplicationGoal <= 20
         && data.timeZoneMode in ['automatic', 'manual']
+        && (!('cardView' in data) || data.cardView in ['detailed', 'compact'])
         && (
           (data.timeZoneMode == 'automatic' && data.timeZone == null)
           || (

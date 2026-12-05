@@ -685,7 +685,7 @@ type DashboardProps = {
 function Dashboard(props: DashboardProps) {
   const singleColumn = useSingleColumnBoard()
   const boardScrollRef = useRef<HTMLDivElement>(null)
-  const filterMenuRef = useDismissibleMenu(props.filterOpen, () => props.setFilterOpen(false))
+  const { menuRef: filterMenuRef, triggerRef: filterTriggerRef } = useDismissibleMenu(props.filterOpen, () => props.setFilterOpen(false))
   const [selectedStage, setSelectedStage] = useState(props.stageOptions[0])
   const [moveApplication, setMoveApplication] = useState<Application | null>(null)
   const [boardRange, setBoardRange] = useState({ start: 1, end: 1, overflow: false, atStart: true, atEnd: false })
@@ -762,7 +762,7 @@ function Dashboard(props: DashboardProps) {
           <div className="toolbar">
             <div className="search-field"><Icon name="search" /><input aria-label="Search applications" value={props.query} onChange={(e) => props.setQuery(e.target.value)} placeholder="Search applications..." />{props.query && <button onClick={() => props.setQuery('')}><Icon name="close" size={15} /></button>}</div>
             <div className="filter-wrap">
-              <button className={props.filterStage !== 'All stages' ? 'secondary-button compact selected' : 'secondary-button compact'} onClick={() => props.setFilterOpen(!props.filterOpen)}><Icon name="filter" />Filter{props.filterStage !== 'All stages' && <span className="filter-count">1</span>}</button>
+              <button ref={filterTriggerRef} className={props.filterStage !== 'All stages' ? 'secondary-button compact selected' : 'secondary-button compact'} onClick={() => props.setFilterOpen(!props.filterOpen)}><Icon name="filter" />Filter{props.filterStage !== 'All stages' && <span className="filter-count">1</span>}</button>
               {props.filterOpen && <div className="filter-menu" ref={filterMenuRef}><span>Hiring stage</span>{['All stages', ...props.stageOptions].map((stage) => <button key={stage} onClick={() => { props.setFilterStage(stage); props.setFilterOpen(false) }}><span className={props.filterStage === stage ? 'radio active' : 'radio'} />{stage}</button>)}</div>}
             </div>
             <button className="icon-button toolbar-more context-menu-trigger" aria-label="Board options"><Icon name="dots" /></button>
@@ -826,14 +826,14 @@ function Dashboard(props: DashboardProps) {
 function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequestMove, onMove, onArchive, setDragged }: { stage: string; items: Application[]; mobile: boolean; timeZone: string; onAdd: (stage: string) => void; onDetails: (app: Application) => void; onRequestMove: (app: Application) => void; onMove: (id: string, stage: string) => void; onArchive: (id: string) => Promise<void>; setDragged: (id: string | null) => void }) {
   const [menu, setMenu] = useState<string | null>(null)
   const [columnMenu, setColumnMenu] = useState(false)
-  const cardMenuRef = useDismissibleMenu(menu !== null, () => setMenu(null))
-  const columnMenuRef = useDismissibleMenu(columnMenu, () => setColumnMenu(false))
+  const { menuRef: cardMenuRef, triggerRef: cardMenuTriggerRef } = useDismissibleMenu(menu !== null, () => setMenu(null))
+  const { menuRef: columnMenuRef, triggerRef: columnMenuTriggerRef } = useDismissibleMenu(columnMenu, () => setColumnMenu(false))
   return (
     <div className="kanban-column" data-kanban-column onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData('appId'); if (id) onMove(id, stage) }}>
-      {!mobile && <div className="column-header"><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><h3>{stage}</h3><span className="count">{items.length}</span><button className="context-menu-trigger" onClick={() => setColumnMenu(!columnMenu)} aria-label={`${stage} options`} aria-expanded={columnMenu}><Icon name="dots" size={17} /></button>{columnMenu && <div className="card-menu column-menu" ref={columnMenuRef}><button onClick={() => { onAdd(stage); setColumnMenu(false) }}><Icon name="plus" />Add application</button></div>}</div>}
+      {!mobile && <div className="column-header"><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><h3>{stage}</h3><span className="count">{items.length}</span><button ref={columnMenuTriggerRef} className="context-menu-trigger" onClick={() => setColumnMenu(!columnMenu)} aria-label={`${stage} options`} aria-expanded={columnMenu}><Icon name="dots" size={17} /></button>{columnMenu && <div className="card-menu column-menu" ref={columnMenuRef}><button onClick={() => { onAdd(stage); setColumnMenu(false) }}><Icon name="plus" />Add application</button></div>}</div>}
       <div className="column-body">
         {items.map((app) => <article className="application-card" key={app.id} draggable={!mobile} onDragStart={(e) => { e.dataTransfer.setData('appId', String(app.id)); setDragged(app.id) }} onDragEnd={() => setDragged(null)} onClick={() => onDetails(app)}>
-          <div className="card-top"><span className={`company-logo ${app.tone}`}>{app.logo}</span><button className="context-menu-trigger" onClick={(e) => { e.stopPropagation(); setMenu(menu === app.id ? null : app.id) }} aria-label="Application menu" aria-expanded={menu === app.id}><Icon name="dots" size={17} /></button>
+          <div className="card-top"><span className={`company-logo ${app.tone}`}>{app.logo}</span><button ref={menu === app.id ? cardMenuTriggerRef : null} className="context-menu-trigger" onClick={(e) => { e.stopPropagation(); setMenu(menu === app.id ? null : app.id) }} aria-label="Application menu" aria-expanded={menu === app.id}><Icon name="dots" size={17} /></button>
             {menu === app.id && <div className="card-menu" ref={cardMenuRef}>
               <button onClick={(e) => { e.stopPropagation(); onDetails(app); setMenu(null) }}><Icon name="edit" />View details</button>
               <button onClick={(e) => { e.stopPropagation(); onRequestMove(app); setMenu(null) }}><Icon name="arrow" />Move to…</button>
@@ -938,8 +938,8 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title?: string; body: string } | null>(null)
   const [isDeletingNote, setIsDeletingNote] = useState(false)
   const [deleteNoteError, setDeleteNoteError] = useState('')
-  const noteMenuRef = useDismissibleMenu(noteMenu !== null, () => setNoteMenu(null))
-  const timelineMenuRef = useDismissibleMenu(timelineMenu !== null, () => setTimelineMenu(null))
+  const { menuRef: noteMenuRef, triggerRef: noteMenuTriggerRef } = useDismissibleMenu(noteMenu !== null, () => setNoteMenu(null))
+  const { menuRef: timelineMenuRef, triggerRef: timelineMenuTriggerRef } = useDismissibleMenu(timelineMenu !== null, () => setTimelineMenu(null))
   const notes = [...getNotes(app)].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
   const history = getStageHistory(app)
 
@@ -968,7 +968,7 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
       {tab === 'Notes' && <div className="detail-section notes-section"><div className="section-heading"><h3>Notes</h3>{!noteEditor && <button onClick={() => setNoteEditor({ title: '', body: '' })}><Icon name="plus" size={15} />Add note</button>}</div>
         {noteEditor && <NoteEditor note={noteEditor} onCancel={() => setNoteEditor(null)} onSave={async (note) => { await onSaveNote(app.id, note); setNoteEditor(null) }} />}
         <div className="notes-list">{notes.map((note) => <article className="note-card" key={note.id}>
-          <div className="note-card-heading"><div><b>{note.title || `${note.body.split('\n')[0].slice(0, 54)}${note.body.split('\n')[0].length > 54 ? '…' : ''}`}</b><div className="note-meta">Created {formatTimestamp(note.createdAt, timeZone)}{note.editedAt && <details className="edited-details"><summary> · Edited</summary><span>Last edited {formatTimestamp(note.editedAt, timeZone)}</span></details>}</div></div><button className="note-menu-button context-menu-trigger" onClick={() => setNoteMenu(noteMenu === note.id ? null : note.id)} aria-label="Note options" aria-expanded={noteMenu === note.id}><Icon name="dots" size={17} /></button>
+          <div className="note-card-heading"><div><b>{note.title || `${note.body.split('\n')[0].slice(0, 54)}${note.body.split('\n')[0].length > 54 ? '…' : ''}`}</b><div className="note-meta">Created {formatTimestamp(note.createdAt, timeZone)}{note.editedAt && <details className="edited-details"><summary> · Edited</summary><span>Last edited {formatTimestamp(note.editedAt, timeZone)}</span></details>}</div></div><button ref={noteMenu === note.id ? noteMenuTriggerRef : null} className="note-menu-button context-menu-trigger" onClick={() => setNoteMenu(noteMenu === note.id ? null : note.id)} aria-label="Note options" aria-expanded={noteMenu === note.id}><Icon name="dots" size={17} /></button>
             {noteMenu === note.id && <div className="card-menu note-menu" ref={noteMenuRef}><button onClick={() => { setNoteEditor({ id: note.id, title: note.title || '', body: note.body }); setNoteMenu(null) }}><Icon name="edit" />Edit note</button><button className="danger-text" onClick={() => { setDeleteTarget(note); setDeleteNoteError(''); setNoteMenu(null) }}><Icon name="trash" />Delete note</button></div>}
           </div><p>{note.body}</p>
         </article>)}</div>
@@ -977,7 +977,7 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
       {tab === 'Timeline' && <div className="detail-section timeline-section"><div className="section-heading"><h3>Application history</h3><span className="timeline-help">Stages determine Kanban placement</span></div><div className="timeline">
         {[...history].reverse().map((entry, reverseIndex) => {
           const current = reverseIndex === 0
-          return <div className="timeline-entry" key={entry.id}><span className={current ? 'current' : ''} /><div><b>{entry.stage}{current && <em>Current</em>}</b><small>Hiring stage · {formatTimestamp(entry.recordedAt, timeZone)}</small></div><button className="timeline-menu-button context-menu-trigger" onClick={() => setTimelineMenu(timelineMenu === entry.id ? null : entry.id)} aria-label={`${entry.stage} timeline options`} aria-expanded={timelineMenu === entry.id}><Icon name="dots" size={17} /></button>
+          return <div className="timeline-entry" key={entry.id}><span className={current ? 'current' : ''} /><div><b>{entry.stage}{current && <em>Current</em>}</b><small>Hiring stage · {formatTimestamp(entry.recordedAt, timeZone)}</small></div><button ref={timelineMenu === entry.id ? timelineMenuTriggerRef : null} className="timeline-menu-button context-menu-trigger" onClick={() => setTimelineMenu(timelineMenu === entry.id ? null : entry.id)} aria-label={`${entry.stage} timeline options`} aria-expanded={timelineMenu === entry.id}><Icon name="dots" size={17} /></button>
             {timelineMenu === entry.id && <div className="card-menu timeline-menu" ref={timelineMenuRef}><button className="danger-text" disabled={history.length <= 1} title={history.length <= 1 ? 'An application must retain one stage' : undefined} onClick={() => { setTimelineMenu(null); onDeleteStage(app.id, entry) }}><Icon name="trash" />Remove stage</button></div>}
           </div>
         })}

@@ -19,12 +19,54 @@ service cloud.firestore {
       return value == null || (value is string && value.size() <= maxLength);
     }
 
+    function validArchiveState(data) {
+      return !data.keys().hasAny(['isArchived', 'archivedAt', 'archiveToken'])
+        || (
+          data.isArchived is bool
+          && (
+            (data.isArchived == false && data.archivedAt == null && data.archiveToken == null)
+            || (
+              data.isArchived == true
+              && data.archivedAt is timestamp
+              && data.archiveToken is string
+              && data.archiveToken.size() > 0
+              && data.archiveToken.size() <= 100
+            )
+          )
+        );
+    }
+
+    function archiveStateUnchanged() {
+      return request.resource.data.get('isArchived', false) == resource.data.get('isArchived', false)
+        && request.resource.data.get('archivedAt', null) == resource.data.get('archivedAt', null)
+        && request.resource.data.get('archiveToken', null) == resource.data.get('archiveToken', null);
+    }
+
+    function validArchiveTransition() {
+      return archiveStateUnchanged()
+        || (
+          resource.data.get('isArchived', false) == false
+          && request.resource.data.get('isArchived', false) == true
+          && request.resource.data.get('archivedAt', null) == request.time
+          && request.resource.data.get('archiveToken', null) is string
+          && request.resource.data.get('archiveToken', '').size() > 0
+          && request.resource.data.get('archiveToken', '').size() <= 100
+        )
+        || (
+          resource.data.get('isArchived', false) == true
+          && request.resource.data.get('isArchived', false) == false
+          && request.resource.data.get('archivedAt', null) == null
+          && request.resource.data.get('archiveToken', null) == null
+        );
+    }
+
     function validApplication(data) {
       return data.keys().hasOnly([
           'company', 'role', 'location', 'stage', 'stageId', 'date',
           'jobPostingUrl', 'description', 'deadline', 'deadlineAt',
           'notes', 'noteEntries', 'stageHistory', 'logo', 'tone',
-          'salary', 'type', 'createdAt', 'updatedAt'
+          'salary', 'type', 'createdAt', 'updatedAt',
+          'isArchived', 'archivedAt', 'archiveToken'
         ])
         && data.keys().hasAll([
           'company', 'role', 'location', 'stage', 'stageId', 'date',
@@ -67,20 +109,27 @@ service cloud.firestore {
         && validOptionalText(data.salary, 100)
         && validOptionalText(data.type, 100)
         && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.updatedAt is timestamp
+        && validArchiveState(data);
     }
 
     match /users/{uid}/applications/{applicationId} {
       allow read: if ownsUserData(uid);
       allow create: if ownsUserData(uid)
         && validApplication(request.resource.data)
+        && request.resource.data.isArchived == false
+        && request.resource.data.archivedAt == null
+        && request.resource.data.archiveToken == null
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if ownsUserData(uid)
         && validApplication(request.resource.data)
+        && validArchiveTransition()
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.updatedAt == request.time;
-      allow delete: if false;
+      allow delete: if ownsUserData(uid)
+        && resource.data.get('isArchived', false) == true
+        && validArchiveState(resource.data);
     }
   }
 }

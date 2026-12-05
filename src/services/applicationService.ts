@@ -31,6 +31,19 @@ export class NoteOperationError extends Error {
   }
 }
 
+export class ArchiveOperationError extends Error {
+  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed'
+
+  constructor(
+    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed',
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ArchiveOperationError'
+    this.code = code
+  }
+}
+
 function getFirestore() {
   if (!firebaseDb) throw new Error('Cloud Firestore is not configured for this application.')
   return firebaseDb
@@ -109,6 +122,9 @@ function mapApplication(id: string, value: Record<string, unknown>): Application
     role: value.role,
     stage: value.stage,
     stageId,
+    isArchived: value.isArchived === true,
+    archivedAt: asIsoString(value.archivedAt) || null,
+    archiveToken: typeof value.archiveToken === 'string' ? value.archiveToken : null,
     location: typeof value.location === 'string' ? value.location : '',
     date: asOptionalString(value.date),
     jobPostingUrl: asOptionalString(value.jobPostingUrl),
@@ -171,6 +187,9 @@ export async function createApplication(uid: string, input: ApplicationInput): P
     location: input.location.trim(),
     stage: input.stage,
     stageId,
+    isArchived: false,
+    archivedAt: null,
+    archiveToken: null,
     date: input.date || null,
     jobPostingUrl: input.jobPostingUrl || null,
     description: input.description || null,
@@ -222,6 +241,75 @@ export async function updateApplicationStage(
     stageId: getStageId(stage),
     stageHistory: serializeHistory(history),
     updatedAt: serverTimestamp(),
+  })
+}
+
+export async function archiveApplication(uid: string, id: string): Promise<string> {
+  const database = getFirestore()
+  const applicationRef = doc(getApplicationsCollection(uid), id)
+  const archiveToken = crypto.randomUUID()
+
+  await runTransaction(database, async (transaction) => {
+    const snapshot = await transaction.get(applicationRef)
+    if (!snapshot.exists()) {
+      throw new ArchiveOperationError('application-not-found', 'This application could not be found. Refresh the board and try again.')
+    }
+    if (snapshot.data().isArchived === true) {
+      throw new ArchiveOperationError('already-archived', 'This application is already archived.')
+    }
+
+    transaction.update(applicationRef, {
+      isArchived: true,
+      archivedAt: serverTimestamp(),
+      archiveToken,
+      updatedAt: serverTimestamp(),
+    })
+  })
+
+  return archiveToken
+}
+
+export async function restoreApplication(uid: string, id: string, expectedArchiveToken?: string): Promise<void> {
+  const database = getFirestore()
+  const applicationRef = doc(getApplicationsCollection(uid), id)
+
+  await runTransaction(database, async (transaction) => {
+    const snapshot = await transaction.get(applicationRef)
+    if (!snapshot.exists()) {
+      throw new ArchiveOperationError('application-not-found', 'This application could not be found. Refresh the archive and try again.')
+    }
+
+    const data = snapshot.data()
+    if (data.isArchived !== true) {
+      throw new ArchiveOperationError('not-archived', 'This application is no longer archived.')
+    }
+    if (expectedArchiveToken && data.archiveToken !== expectedArchiveToken) {
+      throw new ArchiveOperationError('archive-changed', 'This application was archived again after the Undo action. Refresh the archive and try again.')
+    }
+
+    transaction.update(applicationRef, {
+      isArchived: false,
+      archivedAt: null,
+      archiveToken: null,
+      updatedAt: serverTimestamp(),
+    })
+  })
+}
+
+export async function permanentlyDeleteApplication(uid: string, id: string): Promise<void> {
+  const database = getFirestore()
+  const applicationRef = doc(getApplicationsCollection(uid), id)
+
+  await runTransaction(database, async (transaction) => {
+    const snapshot = await transaction.get(applicationRef)
+    if (!snapshot.exists()) {
+      throw new ArchiveOperationError('application-not-found', 'This application could not be found. Refresh the archive and try again.')
+    }
+    if (snapshot.data().isArchived !== true) {
+      throw new ArchiveOperationError('not-archived', 'Only archived applications can be permanently deleted.')
+    }
+
+    transaction.delete(applicationRef)
   })
 }
 
@@ -396,4 +484,28 @@ export function getNoteErrorMessage(error: unknown, operation: 'save' | 'delete'
   return operation === 'delete'
     ? 'The note could not be deleted. Please try again.'
     : 'The note could not be saved. Please try again.'
+}
+
+export function getArchiveErrorMessage(error: unknown): string {
+  if (error instanceof ArchiveOperationError) return error.message
+  if (error instanceof FirebaseError) {
+    switch (error.code) {
+      case 'permission-denied':
+        return 'You do not have permission to change this application.'
+      case 'unavailable':
+      case 'deadline-exceeded':
+        return 'Cloud Firestore is unavailable. Check your connection and try again.'
+      case 'not-found':
+        return 'This application could not be found. Refresh the archive and try again.'
+      case 'unauthenticated':
+        return 'Your sign-in session has expired. Sign in again to continue.'
+      case 'failed-precondition':
+        return 'This application changed before the operation completed. Refresh and try again.'
+    }
+  }
+
+  if (error instanceof Error && error.message === 'Cloud Firestore is not configured for this application.') {
+    return 'Cloud Firestore is not configured. Check the Firebase project setup.'
+  }
+  return 'The archive operation could not be completed. Please try again.'
 }

@@ -39,4 +39,7 @@ const seedApplicationFixtures = [
 export const seedApplications: Application[] = seedApplicationFixtures.map((application) => ({
   ...application,
   stageId: getStageId(application.stage),
+  isArchived: false,
+  archivedAt: null,
+  archiveToken: null,
 }))

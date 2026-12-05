@@ -18,6 +18,9 @@ function applicationData(overrides = {}) {
     location: 'Remote',
     stage: 'Interested',
     stageId: 'interested',
+    isArchived: false,
+    archivedAt: null,
+    archiveToken: null,
     date: null,
     jobPostingUrl: null,
     description: null,
@@ -41,6 +44,13 @@ function applicationData(overrides = {}) {
   }
 }
 
+function assertArchived(application) {
+  if (application.isArchived !== true || !(application.archivedAt instanceof Timestamp)
+    || typeof application.archiveToken !== 'string') {
+    throw new Error('The archived application is missing valid archive metadata.')
+  }
+}
+
 test('authenticated users can create and read applications in their own collection', async (testEnvironment) => {
   const alice = testEnvironment.authenticatedContext('alice').firestore()
   const application = doc(alice, applicationPath('alice'))
@@ -50,15 +60,29 @@ test('authenticated users can create and read applications in their own collecti
 })
 
 test('unauthenticated users cannot read or create application documents', async (testEnvironment) => {
-  const unauthenticated = testEnvironment.unauthenticatedContext().firestore()
+  await testEnvironment.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), applicationPath('alice')), applicationData({
+      isArchived: true,
+      archivedAt: Timestamp.now(),
+      archiveToken: 'private-archive',
+    }))
+  })
 
-  await assertFails(getDoc(doc(unauthenticated, applicationPath('alice'))))
+  const unauthenticated = testEnvironment.unauthenticatedContext().firestore()
+  const archivedApplication = doc(unauthenticated, applicationPath('alice'))
+
+  await assertFails(getDoc(archivedApplication))
+  await assertFails(deleteDoc(archivedApplication))
   await assertFails(setDoc(doc(unauthenticated, applicationPath('alice')), applicationData()))
 })
 
 test('users cannot read, write, or delete another user’s applications', async (testEnvironment) => {
   await testEnvironment.withSecurityRulesDisabled(async (context) => {
-    await setDoc(doc(context.firestore(), applicationPath('bob')), applicationData())
+    await setDoc(doc(context.firestore(), applicationPath('bob')), applicationData({
+      isArchived: true,
+      archivedAt: Timestamp.now(),
+      archiveToken: 'bob-archive',
+    }))
   })
 
   const alice = testEnvironment.authenticatedContext('alice').firestore()
@@ -78,6 +102,7 @@ test('users cannot read, write, or delete another user’s applications', async 
     notes: 1,
     updatedAt: serverTimestamp(),
   }))
+  await assertFails(deleteDoc(bobApplication))
 })
 
 test('users cannot access documents outside the applications collection', async (testEnvironment) => {
@@ -98,6 +123,125 @@ test('application updates cannot change the original creation timestamp', async 
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   }))
+})
+
+test('new applications must begin with valid active archive metadata', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const application = doc(alice, applicationPath('alice'))
+
+  await assertFails(setDoc(application, applicationData({
+    isArchived: true,
+    archivedAt: Timestamp.now(),
+    archiveToken: 'not-allowed-at-creation',
+  })))
+  await assertFails(setDoc(application, applicationData({
+    isArchived: false,
+    archivedAt: Timestamp.now(),
+  })))
+  await assertSucceeds(setDoc(application, applicationData()))
+})
+
+test('owners can archive and restore without changing stage history', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const application = doc(alice, applicationPath('alice'))
+  const noteCreatedAt = Timestamp.now()
+  const noteEditedAt = Timestamp.now()
+  await assertSucceeds(setDoc(application, applicationData({
+    notes: 1,
+    noteEntries: [{
+      id: 'preserved-note',
+      title: 'Interview details',
+      body: 'Follow up next week.',
+      createdAt: noteCreatedAt,
+      editedAt: noteEditedAt,
+    }],
+  })))
+  const before = (await getDoc(application)).data()
+
+  await assertSucceeds(updateDoc(application, {
+    isArchived: true,
+    archivedAt: serverTimestamp(),
+    archiveToken: 'archive-operation-1',
+    updatedAt: serverTimestamp(),
+  }))
+  const archived = (await getDoc(application)).data()
+  assertArchived(archived)
+  if (archived.stage !== before.stage || archived.stageId !== before.stageId
+    || archived.stageHistory[0].id !== before.stageHistory[0].id) {
+    throw new Error('Archiving changed hiring-stage data.')
+  }
+  if (archived.noteEntries[0].id !== 'preserved-note'
+    || !archived.noteEntries[0].createdAt.isEqual(noteCreatedAt)
+    || !archived.noteEntries[0].editedAt.isEqual(noteEditedAt)) {
+    throw new Error('Archiving changed application notes.')
+  }
+
+  await assertSucceeds(updateDoc(application, {
+    company: 'Updated while archived',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(application, {
+    archivedAt: Timestamp.now(),
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(application, {
+    archiveToken: 'changed-by-unrelated-edit',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(updateDoc(application, {
+    isArchived: false,
+    archivedAt: null,
+    archiveToken: null,
+    updatedAt: serverTimestamp(),
+  }))
+  const restored = (await getDoc(application)).data()
+  if (restored.isArchived !== false || restored.archivedAt !== null || restored.archiveToken !== null) {
+    throw new Error('Restoration did not clear archive metadata.')
+  }
+  if (restored.stageHistory[0].id !== before.stageHistory[0].id) {
+    throw new Error('Restoration changed hiring-stage history.')
+  }
+  if (restored.noteEntries[0].id !== 'preserved-note'
+    || !restored.noteEntries[0].createdAt.isEqual(noteCreatedAt)
+    || !restored.noteEntries[0].editedAt.isEqual(noteEditedAt)) {
+    throw new Error('Restoration changed application notes.')
+  }
+})
+
+test('legacy applications without archive fields remain active and updatable', async (testEnvironment) => {
+  const applicationRef = doc(testEnvironment.authenticatedContext('alice').firestore(), applicationPath('alice'))
+  await testEnvironment.withSecurityRulesDisabled(async (context) => {
+    const legacy = applicationData()
+    delete legacy.isArchived
+    delete legacy.archivedAt
+    delete legacy.archiveToken
+    await setDoc(doc(context.firestore(), applicationPath('alice')), legacy)
+  })
+
+  await assertSucceeds(updateDoc(applicationRef, {
+    role: 'Senior Designer',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(updateDoc(applicationRef, {
+    isArchived: true,
+    archivedAt: serverTimestamp(),
+    archiveToken: 'legacy-archive-operation',
+    updatedAt: serverTimestamp(),
+  }))
+})
+
+test('owners can permanently delete archived applications but not active ones', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const application = doc(alice, applicationPath('alice'))
+  await assertSucceeds(setDoc(application, applicationData()))
+  await assertFails(deleteDoc(application))
+  await assertSucceeds(updateDoc(application, {
+    isArchived: true,
+    archivedAt: serverTimestamp(),
+    archiveToken: 'deletable-archive',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(deleteDoc(application))
 })
 
 test('authenticated owners can persist embedded notes with a consistent count', async (testEnvironment) => {

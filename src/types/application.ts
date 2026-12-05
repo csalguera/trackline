@@ -43,6 +43,9 @@ export type Application = {
   role: string
   stage: string
   stageId: string
+  isArchived: boolean
+  archivedAt: string | null
+  archiveToken: string | null
   location: string
   date?: string
   jobPostingUrl?: string

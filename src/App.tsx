@@ -10,7 +10,7 @@ import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } fr
 import type { User } from 'firebase/auth'
 import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
 import { getNotes, getStageHistory, getUserStorageKey } from './utils/applications'
-import { getApplicationErrorMessage } from './services/applicationService'
+import { getApplicationErrorMessage, getNoteErrorMessage } from './services/applicationService'
 
 function Logo() {
   return <div className="brand-mark"><span /><span /><span /></div>
@@ -35,11 +35,13 @@ function AuthenticatedApp({ user }: { user: User }) {
     create: createApplication,
     update: updateApplication,
     updateStage: updateApplicationStage,
+    createNote,
+    updateNote,
+    deleteNote: deleteApplicationNote,
     retry: retryApplications,
   } = applicationStore
   const [page, setPage] = useState<Page>('board')
   const [archived, setArchived] = useState<Application[]>([])
-  const [temporaryNotes, setTemporaryNotes] = useState<Record<string, Pick<Application, 'notes' | 'noteEntries'>>>({})
   const stageWrites = useRef(new Set<string>())
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
@@ -80,10 +82,7 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
 
-  const visibleApplications = useMemo(
-    () => applications.map((app) => ({ ...app, ...temporaryNotes[app.id] })),
-    [applications, temporaryNotes],
-  )
+  const visibleApplications = applications
   const activeApplications = useMemo(
     () => visibleApplications.filter((app) => !archived.some((archivedApp) => archivedApp.id === app.id)),
     [visibleApplications, archived],
@@ -187,24 +186,20 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }
 
-  const saveNote = (applicationId: string, note: { id?: string; title?: string; body: string }) => {
-    const app = visibleApplications.find((item) => item.id === applicationId)
-    if (!app) return
-    const now = new Date().toISOString()
-    const notes = getNotes(app)
-    const nextNotes = note.id
-      ? notes.map((item) => item.id === note.id ? { ...item, title: note.title?.trim() || undefined, body: note.body.trim(), editedAt: now } : item)
-      : [{ id: crypto.randomUUID(), title: note.title?.trim() || undefined, body: note.body.trim(), createdAt: now }, ...notes]
-    setTemporaryNotes((items) => ({ ...items, [applicationId]: { notes: nextNotes.length, noteEntries: nextNotes } }))
-    notify(note.id ? 'Note updated for this session only' : 'Note added for this session only')
+  const saveNote = async (applicationId: string, note: { id?: string; title?: string; body: string }) => {
+    if (note.id) {
+      const updated = await updateNote(applicationId, { id: note.id, title: note.title || '', body: note.body })
+      notify(updated ? 'Note updated' : 'No changes to save')
+      return
+    }
+
+    await createNote(applicationId, { title: note.title || '', body: note.body })
+    notify('Note saved')
   }
 
-  const deleteNote = (applicationId: string, noteId: string) => {
-    const app = visibleApplications.find((item) => item.id === applicationId)
-    if (!app) return
-    const nextNotes = getNotes(app).filter((note) => note.id !== noteId)
-    setTemporaryNotes((items) => ({ ...items, [applicationId]: { notes: nextNotes.length, noteEntries: nextNotes } }))
-    notify('Note removed for this session only')
+  const deleteNote = async (applicationId: string, noteId: string) => {
+    await deleteApplicationNote(applicationId, noteId)
+    notify('Note deleted')
   }
 
   const requestStageRemoval = (applicationId: string, entry: StageHistoryEntry) => {
@@ -717,14 +712,31 @@ function GoalsWidget({ target, onConfigure }: { target: number; onConfigure: () 
   return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{completed}/{target}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${pct}%` }} /></div><p>Goal progress tracking is not available yet.</p></section>
 }
 
-function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => void; onDeleteNote: (applicationId: string, noteId: string) => void; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {
+function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {
   const [noteEditor, setNoteEditor] = useState<{ id?: string; title: string; body: string } | null>(null)
   const [noteMenu, setNoteMenu] = useState<string | null>(null)
   const [timelineMenu, setTimelineMenu] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; title?: string; body: string } | null>(null)
+  const [isDeletingNote, setIsDeletingNote] = useState(false)
+  const [deleteNoteError, setDeleteNoteError] = useState('')
   const noteMenuRef = useDismissibleMenu(noteMenu !== null, () => setNoteMenu(null))
   const timelineMenuRef = useDismissibleMenu(timelineMenu !== null, () => setTimelineMenu(null))
   const notes = [...getNotes(app)].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
   const history = getStageHistory(app)
+
+  const confirmDeleteNote = async () => {
+    if (!deleteTarget || isDeletingNote) return
+    setIsDeletingNote(true)
+    setDeleteNoteError('')
+    try {
+      await onDeleteNote(app.id, deleteTarget.id)
+      setDeleteTarget(null)
+    } catch (error) {
+      setDeleteNoteError(getNoteErrorMessage(error, 'delete'))
+    } finally {
+      setIsDeletingNote(false)
+    }
+  }
 
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="detail-drawer" onMouseDown={(e) => e.stopPropagation()}>
     <div className="drawer-header"><div className="detail-company"><span className={`company-logo large ${app.tone}`}>{app.logo}</span><div><span>{app.company}</span><h2>{app.role}</h2><small>{app.location}</small></div></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
@@ -735,10 +747,10 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
         <div className="detail-section"><div className="section-heading"><h3>Job posting</h3>{app.jobPostingUrl && <a className="text-button" href={app.jobPostingUrl} target="_blank" rel="noreferrer"><Icon name="link" size={15} />Open original</a>}</div><p className="description">{app.description || 'No job description added.'}</p></div>
         <div className="detail-section"><div className="section-heading"><h3>Next up</h3></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>{app.stage === 'Assessment' ? 'Assessment deadline' : 'Interview'}</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div><button onClick={onEvent}>Edit</button></div> : <div className="empty-inline">No upcoming events. <button onClick={onEvent}>Add one</button></div>}</div></>}
       {tab === 'Notes' && <div className="detail-section notes-section"><div className="section-heading"><h3>Notes</h3>{!noteEditor && <button onClick={() => setNoteEditor({ title: '', body: '' })}><Icon name="plus" size={15} />Add note</button>}</div>
-        {noteEditor && <NoteEditor note={noteEditor} onCancel={() => setNoteEditor(null)} onSave={(note) => { onSaveNote(app.id, note); setNoteEditor(null) }} />}
+        {noteEditor && <NoteEditor note={noteEditor} onCancel={() => setNoteEditor(null)} onSave={async (note) => { await onSaveNote(app.id, note); setNoteEditor(null) }} />}
         <div className="notes-list">{notes.map((note) => <article className="note-card" key={note.id}>
-          <div className="note-card-heading"><div><b>{note.title || note.body.split('\n')[0].slice(0, 54)}</b><small>Created {formatTimestamp(note.createdAt, timeZone)}{note.editedAt && <span className="edited-indicator" title={`Last edited ${formatTimestamp(note.editedAt, timeZone)}`}> · Edited</span>}</small></div><button className="note-menu-button" onClick={() => setNoteMenu(noteMenu === note.id ? null : note.id)} aria-label="Note options" aria-expanded={noteMenu === note.id}><Icon name="dots" size={17} /></button>
-            {noteMenu === note.id && <div className="card-menu note-menu" ref={noteMenuRef}><button onClick={() => { setNoteEditor({ id: note.id, title: note.title || '', body: note.body }); setNoteMenu(null) }}><Icon name="edit" />Edit note</button><button className="danger-text" onClick={() => { setNoteMenu(null); if (window.confirm('Delete this note? This cannot be undone.')) onDeleteNote(app.id, note.id) }}><Icon name="trash" />Delete note</button></div>}
+          <div className="note-card-heading"><div><b>{note.title || `${note.body.split('\n')[0].slice(0, 54)}${note.body.split('\n')[0].length > 54 ? '…' : ''}`}</b><div className="note-meta">Created {formatTimestamp(note.createdAt, timeZone)}{note.editedAt && <details className="edited-details"><summary> · Edited</summary><span>Last edited {formatTimestamp(note.editedAt, timeZone)}</span></details>}</div></div><button className="note-menu-button" onClick={() => setNoteMenu(noteMenu === note.id ? null : note.id)} aria-label="Note options" aria-expanded={noteMenu === note.id}><Icon name="dots" size={17} /></button>
+            {noteMenu === note.id && <div className="card-menu note-menu" ref={noteMenuRef}><button onClick={() => { setNoteEditor({ id: note.id, title: note.title || '', body: note.body }); setNoteMenu(null) }}><Icon name="edit" />Edit note</button><button className="danger-text" onClick={() => { setDeleteTarget(note); setDeleteNoteError(''); setNoteMenu(null) }}><Icon name="trash" />Delete note</button></div>}
           </div><p>{note.body}</p>
         </article>)}</div>
         {notes.length === 0 && !noteEditor && <div className="empty-state compact"><Icon name="note" /><h4>No notes yet</h4><p>Add context from interviews, assessments, or recruiter conversations.</p></div>}
@@ -754,13 +766,62 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
       </div></div>}
       {tab === 'Events' && <div className="detail-section"><div className="section-heading"><h3>Events</h3><button onClick={onEvent}><Icon name="plus" size={15} />Create event</button></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>Upcoming interview</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div></div> : <div className="empty-state"><Icon name="calendar" size={28} /><h4>No events yet</h4><p>Schedule an interview, assessment, or follow-up.</p><button className="secondary-button" onClick={onEvent}>Create event</button></div>}</div>}
     </div>
-  </section></div>
+  </section>{deleteTarget && <DeleteNoteDialog
+    title={deleteTarget.title}
+    isDeleting={isDeletingNote}
+    error={deleteNoteError}
+    onClose={() => { if (!isDeletingNote) setDeleteTarget(null) }}
+    onConfirm={() => void confirmDeleteNote()}
+  />}</div>
 }
 
-function NoteEditor({ note, onCancel, onSave }: { note: { id?: string; title: string; body: string }; onCancel: () => void; onSave: (note: { id?: string; title?: string; body: string }) => void }) {
+function DeleteNoteDialog({ title, isDeleting, error, onClose, onConfirm }: { title?: string; isDeleting: boolean; error: string; onClose: () => void; onConfirm: () => void }) {
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isDeleting) onClose()
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [isDeleting, onClose])
+
+  return <div className="modal-backdrop center" onMouseDown={(event) => { event.stopPropagation(); if (!isDeleting) onClose() }}>
+    <section className="dialog confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-note-title" onMouseDown={(event) => event.stopPropagation()}>
+      <div className="dialog-header"><div><h2 id="delete-note-title">Delete this note?</h2><p>{title ? `“${title}” will be permanently removed from the application.` : 'This note will be permanently removed from the application.'}</p></div><button className="icon-button" disabled={isDeleting} onClick={onClose} aria-label="Cancel note deletion"><Icon name="close" /></button></div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="dialog-footer"><button className="secondary-button" disabled={isDeleting} onClick={onClose}>Cancel</button><button className="danger-button" disabled={isDeleting} onClick={onConfirm}>{isDeleting ? 'Deleting…' : 'Delete note'}</button></div>
+    </section>
+  </div>
+}
+
+function NoteEditor({ note, onCancel, onSave }: { note: { id?: string; title: string; body: string }; onCancel: () => void; onSave: (note: { id?: string; title?: string; body: string }) => Promise<void> }) {
   const [title, setTitle] = useState(note.title)
   const [body, setBody] = useState(note.body)
-  return <div className="note-editor"><label>Title <span>Optional</span><input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Recruiter conversation" /></label><label>Note <span>Required</span><textarea value={body} onChange={(event) => setBody(event.target.value)} placeholder="Write your note..." /></label><div><button className="secondary-button" onClick={onCancel}>Cancel</button><button className="primary-button" disabled={!body.trim()} onClick={() => onSave({ id: note.id, title, body })}>Save note</button></div></div>
+  const [isSaving, setIsSaving] = useState(false)
+  const [error, setError] = useState('')
+  const save = async () => {
+    if (isSaving) return
+    const trimmedTitle = title.trim()
+    const trimmedBody = body.trim()
+    if (!trimmedBody) {
+      setError('Enter a note before saving.')
+      return
+    }
+    if (trimmedTitle.length > 120 || trimmedBody.length > 5000) {
+      setError('Titles must be 120 characters or fewer and notes must be 5,000 characters or fewer.')
+      return
+    }
+
+    setIsSaving(true)
+    setError('')
+    try {
+      await onSave({ id: note.id, title: trimmedTitle, body: trimmedBody })
+    } catch (saveError) {
+      setError(getNoteErrorMessage(saveError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+  return <div className="note-editor"><label>Title <span>Optional</span><input autoFocus maxLength={120} disabled={isSaving} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Recruiter conversation" /></label><label>Note <span>Required</span><textarea maxLength={5000} disabled={isSaving} value={body} onChange={(event) => setBody(event.target.value)} placeholder="Write your note..." /></label>{error && <p className="form-error" role="alert">{error}</p>}<div><button className="secondary-button" disabled={isSaving} onClick={onCancel}>Cancel</button><button className="primary-button" disabled={isSaving || !body.trim()} onClick={() => void save()}>{isSaving ? 'Saving…' : 'Save note'}</button></div></div>
 }
 
 function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }: { application?: Application; initialStage: string; onClose: () => void; onQuick?: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {

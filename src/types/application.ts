@@ -27,7 +27,7 @@ export type NoteEntry = {
   title?: string
   body: string
   createdAt: string
-  editedAt?: string
+  editedAt?: string | null
 }
 
 export type StageHistoryEntry = {

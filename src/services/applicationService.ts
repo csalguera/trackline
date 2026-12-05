@@ -5,6 +5,7 @@ import {
   collection,
   doc,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
   updateDoc,
   type Unsubscribe,
@@ -13,10 +14,31 @@ import { getStageId } from '../data/prototype'
 import { firebaseDb } from '../lib/firebase'
 import type { Application, ApplicationInput, ApplicationUpdate, NoteEntry, StageHistoryEntry } from '../types/application'
 
+const maxNoteTitleLength = 120
+const maxNoteBodyLength = 5000
+const maxApplicationNotes = 100
+
+export class NoteOperationError extends Error {
+  readonly code: 'invalid-note' | 'note-limit' | 'application-not-found' | 'note-not-found'
+
+  constructor(
+    code: 'invalid-note' | 'note-limit' | 'application-not-found' | 'note-not-found',
+    message: string,
+  ) {
+    super(message)
+    this.name = 'NoteOperationError'
+    this.code = code
+  }
+}
+
+function getFirestore() {
+  if (!firebaseDb) throw new Error('Cloud Firestore is not configured for this application.')
+  return firebaseDb
+}
+
 function getApplicationsCollection(uid: string) {
   if (!uid) throw new Error('An authenticated user is required to access applications.')
-  if (!firebaseDb) throw new Error('Cloud Firestore is not configured for this application.')
-  return collection(firebaseDb, 'users', uid, 'applications')
+  return collection(getFirestore(), 'users', uid, 'applications')
 }
 
 function asOptionalString(value: unknown): string | undefined {
@@ -31,7 +53,8 @@ function asIsoString(value: unknown): string | undefined {
 }
 
 function mapNotes(value: unknown): NoteEntry[] {
-  if (!Array.isArray(value)) return []
+  if (value == null) return []
+  if (!Array.isArray(value)) throw new Error('Application notes contain invalid data.')
 
   return value.map((entry: unknown) => {
     if (!entry || typeof entry !== 'object') throw new Error('Application notes contain invalid data.')
@@ -78,6 +101,7 @@ function mapApplication(id: string, value: Record<string, unknown>): Application
 
   const stageId = typeof value.stageId === 'string' ? value.stageId : getStageId(value.stage)
   if (stageId !== getStageId(value.stage)) throw new Error('An application document has an invalid hiring stage.')
+  const noteEntries = mapNotes(value.noteEntries)
 
   return {
     id,
@@ -91,14 +115,14 @@ function mapApplication(id: string, value: Record<string, unknown>): Application
     description: asOptionalString(value.description),
     deadline: asOptionalString(value.deadline),
     deadlineAt: asOptionalString(value.deadlineAt),
-    notes: typeof value.notes === 'number' ? value.notes : 0,
+    notes: noteEntries.length,
     logo: typeof value.logo === 'string' ? value.logo : value.company.charAt(0).toUpperCase(),
     tone: typeof value.tone === 'string' ? value.tone : 'blue',
     salary: asOptionalString(value.salary),
     type: asOptionalString(value.type),
     createdAt: asIsoString(value.createdAt),
     updatedAt: asIsoString(value.updatedAt),
-    noteEntries: mapNotes(value.noteEntries),
+    noteEntries,
     stageHistory: mapHistory(value.stageHistory),
   }
 }
@@ -201,6 +225,124 @@ export async function updateApplicationStage(
   })
 }
 
+function validateNote(title: string, body: string) {
+  if (!body) throw new NoteOperationError('invalid-note', 'Enter a note before saving.')
+  if (body.length > maxNoteBodyLength) {
+    throw new NoteOperationError('invalid-note', `Notes must be ${maxNoteBodyLength} characters or fewer.`)
+  }
+  if (title.length > maxNoteTitleLength) {
+    throw new NoteOperationError('invalid-note', `Note titles must be ${maxNoteTitleLength} characters or fewer.`)
+  }
+}
+
+function serializeNotes(notes: NoteEntry[]) {
+  return notes.map((note) => {
+    const createdAt = new Date(note.createdAt)
+    const editedAt = note.editedAt ? new Date(note.editedAt) : null
+    if (Number.isNaN(createdAt.getTime()) || (editedAt && Number.isNaN(editedAt.getTime()))) {
+      throw new Error('Application notes contain an invalid timestamp.')
+    }
+
+    return {
+      id: note.id,
+      title: note.title || '',
+      body: note.body,
+      createdAt: Timestamp.fromDate(createdAt),
+      editedAt: editedAt ? Timestamp.fromDate(editedAt) : null,
+    }
+  })
+}
+
+function getNoteDocument(uid: string, applicationId: string) {
+  if (!applicationId) throw new NoteOperationError('application-not-found', 'This application could not be found.')
+  return doc(getApplicationsCollection(uid), applicationId)
+}
+
+async function updateNotesTransaction(
+  uid: string,
+  applicationId: string,
+  updateNotes: (notes: NoteEntry[]) => NoteEntry[] | null,
+): Promise<boolean> {
+  const database = getFirestore()
+  const applicationRef = getNoteDocument(uid, applicationId)
+
+  return runTransaction(database, async (transaction) => {
+    const snapshot = await transaction.get(applicationRef)
+    if (!snapshot.exists()) {
+      throw new NoteOperationError('application-not-found', 'This application could not be found. Refresh the board and try again.')
+    }
+
+    const notes = mapNotes(snapshot.data().noteEntries)
+    const nextNotes = updateNotes(notes)
+    if (!nextNotes) return false
+    transaction.update(applicationRef, {
+      noteEntries: serializeNotes(nextNotes),
+      notes: nextNotes.length,
+      updatedAt: serverTimestamp(),
+    })
+    return true
+  })
+}
+
+export async function createApplicationNote(
+  uid: string,
+  applicationId: string,
+  input: { title: string; body: string },
+): Promise<void> {
+  const title = input.title.trim()
+  const body = input.body.trim()
+  validateNote(title, body)
+
+  const note: NoteEntry = {
+    id: crypto.randomUUID(),
+    title: title || undefined,
+    body,
+    createdAt: Timestamp.now().toDate().toISOString(),
+    editedAt: null,
+  }
+
+  await updateNotesTransaction(uid, applicationId, (notes) => {
+    if (notes.length >= maxApplicationNotes) {
+      throw new NoteOperationError('note-limit', `An application can have up to ${maxApplicationNotes} notes.`)
+    }
+    return [...notes, note]
+  })
+}
+
+export async function updateApplicationNote(
+  uid: string,
+  applicationId: string,
+  input: { id: string; title: string; body: string },
+): Promise<boolean> {
+  const title = input.title.trim()
+  const body = input.body.trim()
+  validateNote(title, body)
+
+  return updateNotesTransaction(uid, applicationId, (notes) => {
+    const existing = notes.find((note) => note.id === input.id)
+    if (!existing) throw new NoteOperationError('note-not-found', 'This note no longer exists. Refresh the application and try again.')
+    if ((existing.title || '') === title && existing.body === body) return null
+
+    return notes.map((note) => note.id === input.id
+      ? {
+          ...note,
+          title: title || undefined,
+          body,
+          editedAt: Timestamp.now().toDate().toISOString(),
+        }
+      : note)
+  })
+}
+
+export async function deleteApplicationNote(uid: string, applicationId: string, noteId: string): Promise<void> {
+  await updateNotesTransaction(uid, applicationId, (notes) => {
+    if (!notes.some((note) => note.id === noteId)) {
+      throw new NoteOperationError('note-not-found', 'This note no longer exists. Refresh the application and try again.')
+    }
+    return notes.filter((note) => note.id !== noteId)
+  })
+}
+
 export function getApplicationErrorMessage(error: unknown, operation: 'load' | 'save' = 'save'): string {
   const fallbackMessage = operation === 'load'
     ? 'Application data could not be loaded. Check your connection and try again.'
@@ -227,4 +369,31 @@ export function getApplicationErrorMessage(error: unknown, operation: 'load' | '
     default:
       return fallbackMessage
   }
+}
+
+export function getNoteErrorMessage(error: unknown, operation: 'save' | 'delete' = 'save'): string {
+  if (error instanceof NoteOperationError) return error.message
+  if (error instanceof FirebaseError) {
+    switch (error.code) {
+      case 'permission-denied':
+        return 'You do not have permission to change notes for this application.'
+      case 'unavailable':
+      case 'deadline-exceeded':
+        return 'Cloud Firestore is unavailable. Check your connection and try again.'
+      case 'not-found':
+        return 'This application could not be found. Refresh the board and try again.'
+      case 'unauthenticated':
+        return 'Your sign-in session has expired. Sign in again to continue.'
+      case 'invalid-argument':
+      case 'failed-precondition':
+        return 'The note could not be saved because its data is invalid.'
+    }
+  }
+
+  if (error instanceof Error && error.message === 'Cloud Firestore is not configured for this application.') {
+    return 'Cloud Firestore is not configured. Check the Firebase project setup.'
+  }
+  return operation === 'delete'
+    ? 'The note could not be deleted. Please try again.'
+    : 'The note could not be saved. Please try again.'
 }

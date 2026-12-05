@@ -54,6 +54,8 @@ service cloud.firestore {
         && data.notes is int
         && data.notes >= 0
         && data.noteEntries is list
+        && data.noteEntries.size() <= 100
+        && data.notes == data.noteEntries.size()
         && data.stageHistory is list
         && data.stageHistory.size() > 0
         && data.stageHistory.size() <= 100

@@ -53,7 +53,7 @@ The project is designed for students, recent graduates, career changers, and oth
 - **Backward move confirmation** — Moving an application backward in the hiring process prompts the user before later stage history is removed.
 - **Stage history** — The Timeline view records and displays stage changes and application creation activity.
 - **Timeline stage removal** — Individual timeline entries can be removed when more than one stage remains.
-- **Application notes** — Users can add, edit, delete, and review timestamped notes for an application.
+- **Persistent application notes** — Authenticated users can create, edit, and delete structured notes stored with their application in Firestore. Notes retain their original creation time and show the last-edited time when applicable.
 - **Search** — The board searches companies, roles, and locations.
 - **Hiring-stage filtering** — The board filter menu limits visible applications to a selected stage.
 - **Archiving and restoration** — Applications can be archived and later restored to their previous stage.
@@ -75,7 +75,7 @@ The following interactions are user-interface demonstrations rather than integra
 - Quick Add validates a URL and simulates a one-second import, then presents fixed demonstration application data.
 - Daily Goal progress is not currently calculated from applications created during the current day.
 - The upcoming-event list is a neutral disconnected state; it does not update from user-created events.
-- Notes and archive changes are session-only. Archiving only hides an application for the current session; it does not change or delete the Firestore document.
+- Archive changes are session-only. Archiving only hides an application for the current session; it does not change or delete the Firestore document.
 - Application overview editing now saves the supported application fields, and a provided job posting URL can be opened. Job descriptions are shown in full rather than fetched from a URL.
 - Google Calendar, dark appearance, and hiring-stage reorder/rename/add controls are demonstrations rather than working integrations or saved preferences.
 
@@ -94,7 +94,7 @@ The following interactions are user-interface demonstrations rather than integra
 | Custom CSS          | Primary visual implementation, layout, responsive states, and component styling |
 | Oxlint              | JavaScript and React linting                                                    |
 
-No custom backend API or frontend UI framework is used. Cloud Firestore stores the supported application records; notes, archive state, events, and preferences are not fully synchronized.
+No custom backend API or frontend UI framework is used. Cloud Firestore stores application records and embedded application notes; archive state, events, and preferences are not fully synchronized.
 
 ## Getting Started
 
@@ -287,11 +287,14 @@ Most application-specific UI remains consolidated in `src/App.tsx`. Supporting t
 Trackline uses Firebase Authentication for identity and Cloud Firestore for application records. Application documents are stored at `users/{uid}/applications/{applicationId}` and the Firestore listener is the source of truth for the board.
 
 - Firestore document IDs are the canonical application IDs. Documents include a stable `stageId` alongside the existing display label, a date-only `date` string, Timestamp-valued stage history, and server-generated `createdAt`/`updatedAt` metadata.
-- Firestore rules deny unauthenticated access, enforce UID ownership, validate required application fields and stages, preserve original creation timestamps, and deny deletes.
+- Firestore rules deny unauthenticated access, enforce UID ownership, validate required application fields and stages, preserve original creation timestamps, require the note count to match the embedded note collection, limit each collection to 100 notes, and deny application deletion.
+- Notes are stored in the application's existing `noteEntries` array at `users/{uid}/applications/{applicationId}`. Each entry has a stable `id`, optional `title`, required `body`, `createdAt` Firestore Timestamp, and nullable `editedAt` Firestore Timestamp. The `notes` field is maintained as the collection count and derived from the collection when applications are loaded.
+- Creating, editing, and deleting notes runs a Firestore transaction against the owning application document. Only note fields, the note count, and the application's `updatedAt` are written; concurrent changes to the document are retried by Firestore. Note timestamps are client-generated Firestore Timestamps because server timestamp transforms cannot be used inside embedded array entries; application `updatedAt` continues using a server timestamp.
+- Firestore Security Rules enforce ownership, note-count consistency, and the collection-size limit. Rules do not validate each embedded note's individual fields; the client validates required body text and the 120-character title / 5,000-character body limits. Deploy the updated rules with the Firebase CLI command below before using persistent notes.
 - Goals are stored under `trackline:<Firebase UID>:goals`.
 - The selected time zone is stored under `trackline:<Firebase UID>:time-zone`.
 - Existing unscoped prototype application data is left untouched and is not imported into Firestore.
-- Notes remain editable in the current session but are not written to Firestore. Archive state is also temporary; removing an item from the archive returns it to the board and never deletes its document.
+- Archive state is temporary; removing an item from the archive returns it to the board and never deletes its document.
 - Calendar events, daily goal progress, and other settings do not have Firestore persistence.
 - Preference `localStorage` failures fall back to in-memory behavior where storage guards are implemented.
 - Applications synchronize between devices when signed into the same Firebase account. Preferences and the temporary features listed above do not.
@@ -311,7 +314,7 @@ The interface uses desktop, tablet, and mobile CSS breakpoints:
 
 ## Development Status
 
-Trackline is an active university final-project implementation. Google authentication, Firestore-backed application records, and persisted stage movement are implemented. Notes, archive state, calendar integration, daily goal progress, and several settings remain demonstration-only or browser-local.
+Trackline is an active university final-project implementation. Google authentication, Firestore-backed application records, persisted stage movement, and structured application notes are implemented. Archive state, calendar integration, daily goal progress, and several settings remain demonstration-only or browser-local.
 
 The Firebase project must have Authentication and Firestore configured, and the security rules must be deployed before cloud application management works.
 
@@ -319,7 +322,7 @@ The Firebase project must have Authentication and Firestore configured, and the 
 
 - [x] Add real authentication and Google sign-in.
 - [x] Persist job applications and stage movements in Cloud Firestore.
-- [ ] Persist archived items and notes in a cloud database.
+- [x] Persist structured application notes in Cloud Firestore.
 - [ ] Implement real Google Calendar event creation and synchronization.
 - [ ] Replace simulated URL import with reviewed job-posting data extraction.
 - [x] Add application editing for supported job details.

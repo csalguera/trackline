@@ -2,7 +2,10 @@ import { useCallback, useEffect, useState } from 'react'
 import type { Application, ApplicationInput, ApplicationUpdate, StageHistoryEntry } from '../types/application'
 import {
   createApplication,
+  createApplicationNote,
+  deleteApplicationNote,
   subscribeToApplications,
+  updateApplicationNote,
   updateApplication,
   updateApplicationStage,
 } from '../services/applicationService'
@@ -45,7 +48,19 @@ export function useApplications(uid: string) {
     (id: string, stage: string, history: StageHistoryEntry[]) => updateApplicationStage(uid, id, stage, history),
     [uid],
   )
+  const createNote = useCallback(
+    (applicationId: string, note: { title: string; body: string }) => createApplicationNote(uid, applicationId, note),
+    [uid],
+  )
+  const updateNote = useCallback(
+    (applicationId: string, note: { id: string; title: string; body: string }) => updateApplicationNote(uid, applicationId, note),
+    [uid],
+  )
+  const deleteNote = useCallback(
+    (applicationId: string, noteId: string) => deleteApplicationNote(uid, applicationId, noteId),
+    [uid],
+  )
   const retry = useCallback(() => setRetryCount((count) => count + 1), [])
 
-  return { applications, isLoading, error, create, update, updateStage, retry }
+  return { applications, isLoading, error, create, update, updateStage, createNote, updateNote, deleteNote, retry }
 }

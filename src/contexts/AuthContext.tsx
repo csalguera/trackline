@@ -40,12 +40,27 @@ function getAuthErrorMessage(error: unknown): string {
   }
 }
 
+function getSignOutErrorMessage(error: unknown): string {
+  if (error instanceof FirebaseError && error.code === 'auth/network-request-failed') {
+    return 'A network error interrupted sign-out. Check your connection and try again.'
+  }
+  return 'Sign out failed. Please try again.'
+}
+
+function isPopupCancellation(error: unknown): boolean {
+  return error instanceof FirebaseError
+    && (error.code === 'auth/popup-closed-by-user' || error.code === 'auth/cancelled-popup-request')
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [isLoading, setIsLoading] = useState(!firebaseConfigError)
   const [isSigningIn, setIsSigningIn] = useState(false)
+  const [isSwitchingAccount, setIsSwitchingAccount] = useState(false)
+  const [isSigningOut, setIsSigningOut] = useState(false)
   const [error, setError] = useState<string | null>(firebaseConfigError)
-  const isSigningInRef = useRef(false)
+  const authPopupInProgress = useRef(false)
+  const signOutInProgress = useRef(false)
 
   useEffect(() => {
     if (!firebaseAuth) {
@@ -68,9 +83,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const signInWithGoogle = useCallback(async () => {
-    if (!firebaseAuth || isSigningInRef.current) return
+    if (!firebaseAuth || authPopupInProgress.current) return
 
-    isSigningInRef.current = true
+    authPopupInProgress.current = true
     setError(null)
     setIsSigningIn(true)
     try {
@@ -79,24 +94,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (authError) {
       setError(getAuthErrorMessage(authError))
     } finally {
-      isSigningInRef.current = false
+      authPopupInProgress.current = false
       setIsSigningIn(false)
+    }
+  }, [])
+
+  const switchGoogleAccount = useCallback(async () => {
+    if (!firebaseAuth) throw new Error(firebaseConfigError || 'Firebase authentication is unavailable.')
+    if (authPopupInProgress.current || signOutInProgress.current) return
+
+    authPopupInProgress.current = true
+    setIsSwitchingAccount(true)
+    try {
+      const provider = new GoogleAuthProvider()
+      provider.setCustomParameters({ prompt: 'select_account' })
+      await signInWithPopup(firebaseAuth, provider)
+    } catch (authError) {
+      if (!isPopupCancellation(authError)) {
+        throw new Error(getAuthErrorMessage(authError))
+      }
+    } finally {
+      authPopupInProgress.current = false
+      setIsSwitchingAccount(false)
     }
   }, [])
 
   const signOut = useCallback(async () => {
     if (!firebaseAuth) {
-      setError(firebaseConfigError)
-      return
+      throw new Error(firebaseConfigError || 'Firebase authentication is unavailable.')
     }
+    if (signOutInProgress.current) return
+    if (authPopupInProgress.current) throw new Error('Finish account selection before logging out.')
 
-    setError(null)
+    signOutInProgress.current = true
+    setIsSigningOut(true)
     try {
       await firebaseSignOut(firebaseAuth)
     } catch (authError) {
-      setError(authError instanceof FirebaseError && authError.code === 'auth/network-request-failed'
-        ? 'A network error interrupted sign-out. Check your connection and try again.'
-        : 'Sign out failed. Please try again.')
+      throw new Error(getSignOutErrorMessage(authError))
+    } finally {
+      signOutInProgress.current = false
+      setIsSigningOut(false)
     }
   }, [])
 
@@ -104,10 +142,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     user,
     isLoading,
     isSigningIn,
+    isSwitchingAccount,
+    isSigningOut,
     error,
     signInWithGoogle,
+    switchGoogleAccount,
     signOut,
-  }), [user, isLoading, isSigningIn, error, signInWithGoogle, signOut])
+  }), [user, isLoading, isSigningIn, isSwitchingAccount, isSigningOut, error, signInWithGoogle, switchGoogleAccount, signOut])
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

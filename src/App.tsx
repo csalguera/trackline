@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SetStateAction } from 'react'
+import { createPortal } from 'react-dom'
 import { Icon } from './components/Icon'
 import { getStageIndex, getStageId, stages } from './data/prototype'
 import { commonTimeZones } from './data/timezones'
@@ -44,7 +45,7 @@ function App() {
 }
 
 function AuthenticatedApp({ user }: { user: User }) {
-  const { error: authError, signOut } = useAuth()
+  const { error: authError, isSwitchingAccount, isSigningOut, signOut, switchGoogleAccount } = useAuth()
   const applicationStore = useApplications(user.uid)
   const userSettingsStore = useUserSettings(user.uid)
   const {
@@ -148,6 +149,14 @@ function AuthenticatedApp({ user }: { user: User }) {
       setUndoAction(null)
     }, 3500)
     toastTimer.current = timer
+  }
+
+  const handleSwitchAccount = async () => {
+    try {
+      await switchGoogleAccount()
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Google account switching failed. Please try again.', null, true)
+    }
   }
 
   const saveUserPreferences = async (update: UserPreferencesUpdate): Promise<boolean> => {
@@ -474,13 +483,30 @@ function AuthenticatedApp({ user }: { user: User }) {
   return (
     <div className="app-shell">
       {authError && <div className="auth-feedback" role="alert">{authError}</div>}
-      <Sidebar page={page} setPage={setPage} user={user} onSignOut={() => void signOut()} />
+      <Sidebar
+        page={page}
+        setPage={setPage}
+        user={user}
+        onSignOut={signOut}
+        onSwitchAccount={handleSwitchAccount}
+        isSwitchingAccount={isSwitchingAccount}
+        isSigningOut={isSigningOut}
+      />
       <header className="mobile-header">
         <button className="icon-button" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Icon name="menu" /></button>
         <div className="mobile-brand"><Logo /><strong>Trackline</strong></div>
         <button className="avatar-button" onClick={() => setPage('settings')} aria-label="Open profile settings"><UserAvatar user={user} size="small-avatar" /></button>
       </header>
-      {mobileNav && <MobileNav page={page} user={user} onSignOut={() => void signOut()} onClose={() => setMobileNav(false)} onNavigate={(next) => { setPage(next); setMobileNav(false) }} />}
+      {mobileNav && <MobileNav
+        page={page}
+        user={user}
+        onSignOut={signOut}
+        onSwitchAccount={handleSwitchAccount}
+        isSwitchingAccount={isSwitchingAccount}
+        isSigningOut={isSigningOut}
+        onClose={() => setMobileNav(false)}
+        onNavigate={(next) => { setPage(next); setMobileNav(false) }}
+      />}
 
       <main className="main">
         {applicationsError ? <ApplicationsError message={getApplicationErrorMessage(applicationsError, 'load')} onRetry={retryApplications} /> :
@@ -644,7 +670,15 @@ function AuthScreen({ onSignIn, isSigningIn, error }: { onSignIn: () => void; is
   )
 }
 
-function Sidebar({ page, setPage, user, onSignOut }: { page: Page; setPage: (page: Page) => void; user: User; onSignOut: () => void }) {
+function Sidebar({ page, setPage, user, onSignOut, onSwitchAccount, isSwitchingAccount, isSigningOut }: {
+  page: Page
+  setPage: (page: Page) => void
+  user: User
+  onSignOut: () => Promise<void>
+  onSwitchAccount: () => void
+  isSwitchingAccount: boolean
+  isSigningOut: boolean
+}) {
   const name = getUserDisplayName(user)
   return (
     <aside className="sidebar">
@@ -657,20 +691,249 @@ function Sidebar({ page, setPage, user, onSignOut }: { page: Page; setPage: (pag
         <button className={page === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('settings')}><Icon name="settings" />Settings</button>
       </nav>
       <div className="sidebar-tip"><span><Icon name="sparkle" size={16} />Quick tip</span><p>Keep notes after every conversation while details are fresh.</p></div>
-      <button className="profile-row" onClick={onSignOut} aria-label="Sign out" title="Sign out"><UserAvatar user={user} /><span><b>{name}</b><small>{user.email || 'Google account'}</small></span><Icon name="chevron" size={16} /></button>
+      <AccountMenu
+        key={page}
+        user={user}
+        triggerClassName="profile-row"
+        triggerLabel={`Account options for ${name}`}
+        onSignOut={onSignOut}
+        onSwitchAccount={onSwitchAccount}
+        isSwitchingAccount={isSwitchingAccount}
+        isSigningOut={isSigningOut}
+      >
+        <UserAvatar user={user} />
+        <span><b>{name}</b><small>{user.email || 'Google account'}</small></span>
+      </AccountMenu>
     </aside>
   )
 }
 
-function MobileNav({ page, user, onSignOut, onClose, onNavigate }: { page: Page; user: User; onSignOut: () => void; onClose: () => void; onNavigate: (page: Page) => void }) {
+function MobileNav({ page, user, onSignOut, onSwitchAccount, isSwitchingAccount, isSigningOut, onClose, onNavigate }: {
+  page: Page
+  user: User
+  onSignOut: () => Promise<void>
+  onSwitchAccount: () => void
+  isSwitchingAccount: boolean
+  isSigningOut: boolean
+  onClose: () => void
+  onNavigate: (page: Page) => void
+}) {
   const name = getUserDisplayName(user)
   return <div className="mobile-nav-backdrop" onMouseDown={onClose}><aside className="mobile-nav" onMouseDown={(e) => e.stopPropagation()}>
     <div className="mobile-nav-head"><div className="brand"><Logo /><span>Trackline</span></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
     <button className={page === 'board' ? 'nav-item active' : 'nav-item'} onClick={() => onNavigate('board')}><Icon name="board" />Board</button>
     <button className={page === 'archive' ? 'nav-item active' : 'nav-item'} onClick={() => onNavigate('archive')}><Icon name="archive" />Archive</button>
     <button className={page === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => onNavigate('settings')}><Icon name="settings" />Settings</button>
-    <button className="mobile-account" onClick={onSignOut}><UserAvatar user={user} /><span><b>{name}</b><small>{user.email || 'Google account'}</small></span><span className="mobile-sign-out">Sign out</span></button>
+    <AccountMenu
+      className="mobile-account-wrap"
+      user={user}
+      triggerClassName="mobile-account"
+      triggerLabel={`Account options for ${name}`}
+      onSignOut={onSignOut}
+      onSwitchAccount={onSwitchAccount}
+      isSwitchingAccount={isSwitchingAccount}
+      isSigningOut={isSigningOut}
+    >
+      <UserAvatar user={user} />
+      <span><b>{name}</b><small>{user.email || 'Google account'}</small></span>
+    </AccountMenu>
   </aside></div>
+}
+
+function AccountMenu({ user, className = '', triggerClassName, triggerLabel, onSignOut, onSwitchAccount, isSwitchingAccount, isSigningOut, children }: {
+  user: User
+  className?: string
+  triggerClassName: string
+  triggerLabel: string
+  onSignOut: () => Promise<void>
+  onSwitchAccount: () => void
+  isSwitchingAccount: boolean
+  isSigningOut: boolean
+  children: ReactNode
+}) {
+  const menuId = useId()
+  const [isOpen, setIsOpen] = useState(false)
+  const [isLogoutDialogOpen, setIsLogoutDialogOpen] = useState(false)
+  const [isLoggingOut, setIsLoggingOut] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
+  const logoutInProgress = useRef(false)
+  const { menuRef, triggerRef } = useDismissibleMenu(isOpen, () => setIsOpen(false))
+  const isLogoutPending = isLoggingOut || isSigningOut
+
+  const closeLogoutDialog = () => {
+    if (isLogoutPending) return
+    setIsLogoutDialogOpen(false)
+    setLogoutError('')
+    window.requestAnimationFrame(() => triggerRef.current?.focus())
+  }
+
+  const confirmLogout = async () => {
+    if (logoutInProgress.current || isLogoutPending) return
+    logoutInProgress.current = true
+    setIsLoggingOut(true)
+    setLogoutError('')
+    try {
+      await onSignOut()
+    } catch (error) {
+      setLogoutError(error instanceof Error ? error.message : 'Sign out failed. Please try again.')
+    } finally {
+      logoutInProgress.current = false
+      setIsLoggingOut(false)
+    }
+  }
+
+  const focusFirstMenuItem = () => {
+    window.requestAnimationFrame(() => menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus())
+  }
+
+  const handleAccountMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+    if (items.length === 0) return
+    event.preventDefault()
+    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? items.length - 1
+        : (currentIndex + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+    items[nextIndex].focus()
+  }
+
+  return <div className={`account-menu-wrap ${className}`}>
+    <button
+      ref={triggerRef}
+      type="button"
+      className={`account-menu-trigger ${triggerClassName}`}
+      aria-label={triggerLabel}
+      aria-haspopup="menu"
+      aria-expanded={isOpen}
+      aria-controls={menuId}
+      onClick={() => {
+        if (isOpen) {
+          setIsOpen(false)
+          return
+        }
+        setIsOpen(true)
+        focusFirstMenuItem()
+      }}
+      onKeyDown={(event) => {
+        if (!isOpen && event.key === 'ArrowDown') {
+          event.preventDefault()
+          setIsOpen(true)
+          focusFirstMenuItem()
+        }
+      }}
+    >
+      {children}
+      <Icon name="chevron" size={16} />
+    </button>
+    {isOpen && <div
+      id={menuId}
+      className="card-menu account-menu"
+      ref={menuRef}
+      role="menu"
+      aria-label="Account options"
+      onKeyDown={handleAccountMenuKeyDown}
+      onBlur={(event) => {
+        const nextFocused = event.relatedTarget
+        if (!(nextFocused instanceof Node) || (!menuRef.current?.contains(nextFocused) && nextFocused !== triggerRef.current)) {
+          setIsOpen(false)
+        }
+      }}
+    >
+      <div className="account-menu-identity" role="group" aria-label="Signed-in account">
+        <span>Signed in as</span>
+        <strong>{user.email || 'Email not available'}</strong>
+      </div>
+      <button type="button" role="menuitem" disabled={isSwitchingAccount || isSigningOut} onClick={() => {
+        setIsOpen(false)
+        triggerRef.current?.focus()
+        onSwitchAccount()
+      }}>
+        <Icon name="switchAccount" size={16} />{isSwitchingAccount ? 'Switching account…' : 'Switch account'}
+      </button>
+      <button type="button" role="menuitem" className="account-menu-logout" disabled={isSwitchingAccount || isSigningOut} onClick={() => {
+        setIsOpen(false)
+        setLogoutError('')
+        setIsLogoutDialogOpen(true)
+      }}>
+        <Icon name="logout" size={16} />Log out
+      </button>
+    </div>}
+    {isLogoutDialogOpen && createPortal(<LogoutConfirmationDialog
+      pending={isLogoutPending}
+      error={logoutError}
+      onClose={closeLogoutDialog}
+      onConfirm={() => void confirmLogout()}
+    />, document.body)}
+  </div>
+}
+
+function LogoutConfirmationDialog({ pending, error, onClose, onConfirm }: {
+  pending: boolean
+  error: string
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  const dialogId = useId()
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  const confirmRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    cancelRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || pending) return
+      event.preventDefault()
+      event.stopPropagation()
+      onClose()
+    }
+    document.addEventListener('keydown', closeOnEscape, true)
+    return () => document.removeEventListener('keydown', closeOnEscape, true)
+  }, [onClose, pending])
+
+  const keepFocusInDialog = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Tab') return
+    if (event.shiftKey && document.activeElement === cancelRef.current) {
+      event.preventDefault()
+      confirmRef.current?.focus()
+    } else if (!event.shiftKey && document.activeElement === confirmRef.current) {
+      event.preventDefault()
+      cancelRef.current?.focus()
+    }
+  }
+
+  return <div
+    className="modal-backdrop center logout-modal-backdrop"
+    onPointerDown={(event) => {
+      if (event.target === event.currentTarget && !pending) onClose()
+    }}
+  >
+    <section
+      className="dialog confirmation-dialog logout-confirmation"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby={`${dialogId}-title`}
+      aria-describedby={`${dialogId}-description`}
+      onPointerDown={(event) => event.stopPropagation()}
+      onKeyDown={keepFocusInDialog}
+    >
+      <div className="dialog-header">
+        <div>
+          <h2 id={`${dialogId}-title`}>Log out?</h2>
+          <p id={`${dialogId}-description`}>Your saved applications and preferences will remain available the next time you sign in.</p>
+        </div>
+      </div>
+      {error && <p className="logout-error" role="alert">{error}</p>}
+      <div className="dialog-footer">
+        <button ref={cancelRef} className="secondary-button" disabled={pending} onClick={onClose}>Cancel</button>
+        <button ref={confirmRef} className="danger-button" disabled={pending} onClick={onConfirm}>{pending ? 'Logging out…' : 'Log out'}</button>
+      </div>
+    </section>
+  </div>
 }
 
 type DashboardProps = {

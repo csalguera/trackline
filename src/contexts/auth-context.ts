@@ -5,8 +5,11 @@ export type AuthContextValue = {
   user: User | null
   isLoading: boolean
   isSigningIn: boolean
+  isSwitchingAccount: boolean
+  isSigningOut: boolean
   error: string | null
   signInWithGoogle: () => Promise<void>
+  switchGoogleAccount: () => Promise<void>
   signOut: () => Promise<void>
 }
 

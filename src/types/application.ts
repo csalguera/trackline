@@ -13,6 +13,7 @@ export type IconName =
   | 'goal'
   | 'inbox'
   | 'link'
+  | 'logout'
   | 'menu'
   | 'note'
   | 'plus'
@@ -20,6 +21,7 @@ export type IconName =
   | 'search'
   | 'settings'
   | 'sparkle'
+  | 'switchAccount'
   | 'trash'
   | 'user'
 

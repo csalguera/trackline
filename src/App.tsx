@@ -7,6 +7,7 @@ import { useSingleColumnBoard } from './hooks/useSingleColumnBoard'
 import { useAuth } from './hooks/useAuth'
 import { useApplications } from './hooks/useApplications'
 import { useUserSettings } from './hooks/useUserSettings'
+import { useCurrentCalendarDate } from './hooks/useCurrentCalendarDate'
 import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } from './types/application'
 import type { UserPreferencesSnapshot, UserPreferencesUpdate } from './types/userSettings'
 import type { User } from 'firebase/auth'
@@ -14,6 +15,13 @@ import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/f
 import { getNotes, getStageHistory } from './utils/applications'
 import { DEFAULT_USER_PREFERENCES, isValidDailyApplicationGoal, isValidIanaTimeZone } from './utils/userSettings.mjs'
 import { createUndoActionStateUpdater, type UndoAction } from './utils/undoActionState.mjs'
+import {
+  calculateDailyApplicationProgress,
+  getApplicationDateForStageChange,
+  getCalendarDate,
+  getDailyGoalMessage,
+  getInitialApplicationDate,
+} from './utils/applicationGoal.mjs'
 import {
   getVisibleArchiveSelectionState,
   reconcileArchiveSelection,
@@ -81,6 +89,16 @@ function AuthenticatedApp({ user }: { user: User }) {
   const timeZoneMode = preferences?.timeZoneMode ?? DEFAULT_USER_PREFERENCES.timeZoneMode
   const manualTimeZone = preferences?.timeZone ?? null
   const timeZone = timeZoneMode === 'manual' && manualTimeZone ? manualTimeZone : detectBrowserTimeZone()
+  const today = useCurrentCalendarDate(timeZone)
+  const goalProgress = useMemo(
+    () => calculateDailyApplicationProgress(applications, today, goalTarget),
+    [applications, today, goalTarget],
+  )
+  const goalStatus = userSettingsStore.loading
+    ? 'loading'
+    : userSettingsStore.error || !preferences
+      ? 'unavailable'
+      : 'ready'
   const [addStage, setAddStage] = useState('Interested')
   const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
@@ -148,11 +166,11 @@ function AuthenticatedApp({ user }: { user: User }) {
     setModal('details')
   }
 
-  const persistStageChange = async (id: string, stage: string, history: StageHistoryEntry[]) => {
+  const persistStageChange = async (id: string, stage: string, history: StageHistoryEntry[], applicationDate?: string | null) => {
     if (stageWrites.current.has(id)) return false
     stageWrites.current.add(id)
     try {
-      await updateApplicationStage(id, stage, history)
+      await updateApplicationStage(id, stage, history, applicationDate)
       return true
     } catch (error) {
       notify(getApplicationErrorMessage(error), null, true)
@@ -178,6 +196,12 @@ function AuthenticatedApp({ user }: { user: User }) {
     const destinationIndex = getStageIndex(destinationId)
     if (currentIndex < 0 || destinationIndex < 0) return
     const history = getStageHistory(app)
+    const applicationDate = getApplicationDateForStageChange(
+      app.stageId,
+      destinationId,
+      app.date,
+      getCalendarDate(new Date(), timeZone),
+    )
 
     if (destinationIndex < currentIndex) {
       const existingDestination = history.map((entry) => entry.stage).lastIndexOf(stage)
@@ -194,7 +218,7 @@ function AuthenticatedApp({ user }: { user: User }) {
       return
     }
 
-    void persistStageChange(id, stage, [...history, createStageEntry(stage)]).then((saved) => {
+    void persistStageChange(id, stage, [...history, createStageEntry(stage)], applicationDate).then((saved) => {
       if (saved) notify(`Application moved to ${stage}`, app)
     })
   }
@@ -250,7 +274,12 @@ function AuthenticatedApp({ user }: { user: User }) {
       if (undoAction) {
         notify(await undoAction())
       } else if (undoApplication) {
-        const saved = await persistStageChange(undoApplication.id, undoApplication.stage, getStageHistory(undoApplication))
+        const saved = await persistStageChange(
+          undoApplication.id,
+          undoApplication.stage,
+          getStageHistory(undoApplication),
+          undoApplication.date ?? null,
+        )
         if (saved) notify('Application move undone')
       }
     } catch (error) {
@@ -422,7 +451,8 @@ function AuthenticatedApp({ user }: { user: User }) {
   }
 
   const handleCreateApplication = async (input: ApplicationInput) => {
-    await createApplication(input)
+    const date = getInitialApplicationDate(getStageId(input.stage), input.date, getCalendarDate(new Date(), timeZone))
+    await createApplication({ ...input, date })
     setModal(null)
     notify(`${input.company} added to ${input.stage}`)
   }
@@ -435,7 +465,8 @@ function AuthenticatedApp({ user }: { user: User }) {
   }
 
   const handleQuickAdd = async (input: ApplicationInput) => {
-    await createApplication(input)
+    const date = getInitialApplicationDate(getStageId(input.stage), input.date, getCalendarDate(new Date(), timeZone))
+    await createApplication({ ...input, date })
     setModal(null)
     notify(`${input.company} added to ${input.stage}`)
   }
@@ -474,7 +505,8 @@ function AuthenticatedApp({ user }: { user: User }) {
             dragged={dragged}
             setDragged={setDragged}
             goalsEnabled={goalsEnabled}
-            goalTarget={goalTarget}
+            goalProgress={goalProgress}
+            goalStatus={goalStatus}
             onConfigureGoals={openGoalSettings}
           />
         )}
@@ -646,7 +678,8 @@ type DashboardProps = {
   filterOpen: boolean; setFilterOpen: (v: boolean) => void; filterStage: string; setFilterStage: (v: string) => void
   onAdd: () => void; onAddToStage: (stage: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: string, stage: string) => void
   onArchive: (id: string) => Promise<void>; dragged: string | null; setDragged: (id: string | null) => void
-  goalsEnabled: boolean; goalTarget: number; onConfigureGoals: () => void
+  goalsEnabled: boolean; goalProgress: ReturnType<typeof calculateDailyApplicationProgress>
+  goalStatus: 'loading' | 'unavailable' | 'ready'; onConfigureGoals: () => void
 }
 
 function Dashboard(props: DashboardProps) {
@@ -775,7 +808,11 @@ function Dashboard(props: DashboardProps) {
         </section>
         <aside className="widgets">
           <UpcomingEvents />
-          {props.goalsEnabled ? <GoalsWidget target={props.goalTarget} onConfigure={props.onConfigureGoals} /> : <EnableGoals onConfigure={props.onConfigureGoals} />}
+          {props.goalStatus !== 'ready'
+            ? <GoalsWidget progress={props.goalProgress} status={props.goalStatus} onConfigure={props.onConfigureGoals} />
+            : props.goalsEnabled
+              ? <GoalsWidget progress={props.goalProgress} status="ready" onConfigure={props.onConfigureGoals} />
+              : <EnableGoals onConfigure={props.onConfigureGoals} />}
         </aside>
       </div>
       {moveApplication && <MoveStageDialog app={moveApplication} stageOptions={props.stageOptions} onClose={() => setMoveApplication(null)} onMove={(stage) => {
@@ -880,10 +917,18 @@ function EnableGoals({ onConfigure }: { onConfigure: () => void }) {
   return <section className="widget goals-empty"><span className="goal-illustration"><Icon name="goal" size={24} /></span><div><h3>Set a daily goal</h3><p>A gentle target can help you stay consistent. No streaks, no pressure.</p></div><button className="text-button" onClick={onConfigure}>Set a goal <Icon name="arrow" size={15} /></button></section>
 }
 
-function GoalsWidget({ target, onConfigure }: { target: number; onConfigure: () => void }) {
-  const completed = 0
-  const pct = target === 0 ? 0 : Math.min(100, (completed / target) * 100)
-  return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{completed}/{target}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${pct}%` }} /></div><p>Goal progress tracking is not available yet.</p></section>
+function GoalsWidget({ progress, status, onConfigure }: {
+  progress: ReturnType<typeof calculateDailyApplicationProgress>
+  status: 'loading' | 'unavailable' | 'ready'
+  onConfigure: () => void
+}) {
+  const count = status === 'ready' ? `${progress.completedApplications}/${progress.dailyGoal}` : '—'
+  const message = status === 'loading'
+    ? 'Loading your daily goal…'
+    : status === 'unavailable'
+      ? 'Daily goal settings are unavailable. Open Settings to retry.'
+      : getDailyGoalMessage(progress)
+  return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{count}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${status === 'ready' ? progress.progressPercentage : 0}%` }} /></div><p aria-live="polite">{message}</p></section>
 }
 
 function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {

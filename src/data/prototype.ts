@@ -1,14 +1,6 @@
 import type { Application } from '../types/application'
-
-export const stageDefinitions = [
-  { id: 'interested', label: 'Interested' },
-  { id: 'applied', label: 'Applied' },
-  { id: 'phone-screen', label: 'Phone Screen' },
-  { id: 'assessment', label: 'Assessment' },
-  { id: 'interview', label: 'Interview' },
-  { id: 'final-interview', label: 'Final Interview' },
-  { id: 'offer', label: 'Offer' },
-] as const
+import { stageDefinitions } from './stages.mjs'
+export { isSubmittedStage, stageDefinitions } from './stages.mjs'
 
 export type StageId = typeof stageDefinitions[number]['id']
 

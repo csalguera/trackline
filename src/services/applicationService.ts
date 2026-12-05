@@ -237,11 +237,13 @@ export async function updateApplicationStage(
   id: string,
   stage: string,
   history: StageHistoryEntry[],
+  applicationDate?: string | null,
 ): Promise<void> {
   await updateDoc(doc(getApplicationsCollection(uid), id), {
     stage,
     stageId: getStageId(stage),
     stageHistory: serializeHistory(history),
+    ...(applicationDate !== undefined ? { date: applicationDate } : {}),
     updatedAt: serverTimestamp(),
   })
 }

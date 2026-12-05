@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test:application-goal": "node --test tests/applicationGoal.test.mjs",
     "test:archive-selection": "node --test tests/archiveSelection.test.mjs",
     "test:undo-action": "node --test tests/undoActionState.test.mjs",
     "test:user-settings": "node --test tests/userSettings.test.mjs",

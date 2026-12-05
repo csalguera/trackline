@@ -49,7 +49,8 @@ export function useApplications(uid: string) {
   const create = useCallback((input: ApplicationInput) => createApplication(uid, input), [uid])
   const update = useCallback((id: string, input: ApplicationUpdate) => updateApplication(uid, id, input), [uid])
   const updateStage = useCallback(
-    (id: string, stage: string, history: StageHistoryEntry[]) => updateApplicationStage(uid, id, stage, history),
+    (id: string, stage: string, history: StageHistoryEntry[], applicationDate?: string | null) =>
+      updateApplicationStage(uid, id, stage, history, applicationDate),
     [uid],
   )
   const createNote = useCallback(

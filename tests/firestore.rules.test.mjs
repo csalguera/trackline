@@ -441,6 +441,43 @@ test('owners can archive and restore without changing stage history', async (tes
   }
 })
 
+test('stage transitions can persist and undo a date-only submission date', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const application = doc(alice, applicationPath('alice'))
+  await assertSucceeds(setDoc(application, applicationData()))
+  const original = (await getDoc(application)).data()
+  const appliedAt = Timestamp.now()
+
+  await assertSucceeds(updateDoc(application, {
+    stage: 'Applied',
+    stageId: 'applied',
+    date: '2026-12-05',
+    stageHistory: [...original.stageHistory, {
+      id: 'applied',
+      stage: 'Applied',
+      stageId: 'applied',
+      recordedAt: appliedAt,
+    }],
+    updatedAt: serverTimestamp(),
+  }))
+  const submitted = (await getDoc(application)).data()
+  if (submitted.date !== '2026-12-05' || submitted.stageId !== 'applied') {
+    throw new Error('The submission date was not stored with the stage transition.')
+  }
+
+  await assertSucceeds(updateDoc(application, {
+    stage: 'Interested',
+    stageId: 'interested',
+    date: null,
+    stageHistory: original.stageHistory,
+    updatedAt: serverTimestamp(),
+  }))
+  const undone = (await getDoc(application)).data()
+  if (undone.date !== null || undone.stageId !== 'interested') {
+    throw new Error('Undo did not restore the previous date and stage.')
+  }
+})
+
 test('legacy applications without archive fields remain active and updatable', async (testEnvironment) => {
   const applicationRef = doc(testEnvironment.authenticatedContext('alice').firestore(), applicationPath('alice'))
   await testEnvironment.withSecurityRulesDisabled(async (context) => {

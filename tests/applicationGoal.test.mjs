@@ -76,6 +76,21 @@ test('submission eligibility and application-date assignment use stable stage ID
   assert.equal(getApplicationDateForStageChange('applied', 'interested', today, '2026-12-06'), undefined)
 })
 
+test('configured stages drive submission dates and daily-goal progress', () => {
+  const stages = [
+    { id: 'recruiter-screen', submitted: false },
+    { id: 'technical-interview', submitted: true },
+  ]
+  assert.equal(isSubmittedStage('recruiter-screen', stages), false)
+  assert.equal(isSubmittedStage('technical-interview', stages), true)
+  assert.equal(getInitialApplicationDate('technical-interview', undefined, today, stages), today)
+  assert.equal(getApplicationDateForStageChange('recruiter-screen', 'technical-interview', undefined, today, stages), today)
+  assert.equal(calculateDailyApplicationProgress([
+    application('submitted', 'technical-interview', today),
+    application('not-submitted', 'recruiter-screen', today),
+  ], today, 3, stages).completedApplications, 1)
+})
+
 test('date corrections and backward-stage corrections immediately change derived progress', () => {
   const historical = application('corrected', 'applied', '2026-12-04')
   assert.equal(calculateDailyApplicationProgress([historical], today, 3).completedApplications, 0)

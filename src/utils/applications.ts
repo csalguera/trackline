@@ -1,4 +1,3 @@
-import { getStageId } from '../data/prototype'
 import type { Application, StageHistoryEntry } from '../types/application'
 
 export function getNotes(app: Application) {
@@ -10,7 +9,7 @@ export function getStageHistory(app: Application): StageHistoryEntry[] {
   return [{
     id: 'initial-stage',
     stage: app.stage,
-    stageId: app.stageId || getStageId(app.stage),
+    stageId: app.stageId,
     recordedAt: app.createdAt || new Date().toISOString(),
   }]
 }

@@ -38,6 +38,9 @@ export type StageHistoryEntry = {
   stage: string
   stageId: string
   recordedAt: string
+  kind?: 'transition' | 'administrative-reassignment'
+  previousStage?: string
+  previousStageId?: string
 }
 
 export type Application = {
@@ -71,6 +74,7 @@ export type ApplicationInput = {
   company: string
   role: string
   stage: string
+  stageId: string
   location: string
   date?: string
   jobPostingUrl?: string
@@ -79,7 +83,7 @@ export type ApplicationInput = {
   salary?: string
 }
 
-export type ApplicationUpdate = Omit<ApplicationInput, 'stage'>
+export type ApplicationUpdate = Omit<ApplicationInput, 'stage' | 'stageId'>
 
 export type Page = 'board' | 'archive' | 'settings'
 export type Modal = 'add' | 'edit' | 'details' | 'event' | 'quick' | null

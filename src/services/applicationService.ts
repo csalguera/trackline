@@ -1,8 +1,6 @@
 import { FirebaseError } from 'firebase/app'
 import {
   Timestamp,
-  addDoc,
-  collection,
   doc,
   onSnapshot,
   runTransaction,
@@ -10,8 +8,7 @@ import {
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore'
-import { getStageId } from '../data/prototype'
-import { firebaseDb } from '../lib/firebase'
+import { getApplicationsCollection, getBoardConfigurationReference, getFirestoreDatabase } from './firestoreReferences'
 import type { Application, ApplicationInput, ApplicationUpdate, NoteEntry, StageHistoryEntry } from '../types/application'
 
 const maxNoteTitleLength = 120
@@ -32,26 +29,16 @@ export class NoteOperationError extends Error {
 }
 
 export class ArchiveOperationError extends Error {
-  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications'
+  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications' | 'stage-deleted'
 
   constructor(
-    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications',
+    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications' | 'stage-deleted',
     message: string,
   ) {
     super(message)
     this.name = 'ArchiveOperationError'
     this.code = code
   }
-}
-
-function getFirestore() {
-  if (!firebaseDb) throw new Error('Cloud Firestore is not configured for this application.')
-  return firebaseDb
-}
-
-function getApplicationsCollection(uid: string) {
-  if (!uid) throw new Error('An authenticated user is required to access applications.')
-  return collection(getFirestore(), 'users', uid, 'applications')
 }
 
 function asOptionalString(value: unknown): string | undefined {
@@ -94,17 +81,35 @@ function mapHistory(value: unknown): StageHistoryEntry[] {
     if (!entry || typeof entry !== 'object') throw new Error('Application stage history contains invalid data.')
     const data = entry as Record<string, unknown>
     if (typeof data.stage !== 'string') throw new Error('Application stage history contains an invalid stage.')
-    const stageId = typeof data.stageId === 'string' ? data.stageId : getStageId(data.stage)
-    if (stageId !== getStageId(data.stage)) throw new Error('Application stage history contains an invalid stage identifier.')
+    const stageId = typeof data.stageId === 'string' ? data.stageId : getLegacyStageId(data.stage)
     const recordedAt = asIsoString(data.recordedAt)
     if (!recordedAt) throw new Error('Application stage history contains an invalid timestamp.')
+    const kind = data.kind === 'administrative-reassignment' ? data.kind : 'transition'
     return {
       id: typeof data.id === 'string' ? data.id : crypto.randomUUID(),
       stage: data.stage,
       stageId,
       recordedAt,
+      kind,
+      ...(typeof data.previousStage === 'string' ? { previousStage: data.previousStage } : {}),
+      ...(typeof data.previousStageId === 'string' ? { previousStageId: data.previousStageId } : {}),
     }
   })
+}
+
+function getLegacyStageId(stage: string): string {
+  const legacyStages: Record<string, string> = {
+    Interested: 'interested',
+    Applied: 'applied',
+    'Phone Screen': 'phone-screen',
+    Assessment: 'assessment',
+    Interview: 'interview',
+    'Final Interview': 'final-interview',
+    Offer: 'offer',
+  }
+  const stageId = legacyStages[stage]
+  if (!stageId) throw new Error('Application stage history contains an invalid stage identifier.')
+  return stageId
 }
 
 function mapApplication(id: string, value: Record<string, unknown>): Application {
@@ -112,8 +117,7 @@ function mapApplication(id: string, value: Record<string, unknown>): Application
     throw new Error('An application document is missing required fields.')
   }
 
-  const stageId = typeof value.stageId === 'string' ? value.stageId : getStageId(value.stage)
-  if (stageId !== getStageId(value.stage)) throw new Error('An application document has an invalid hiring stage.')
+  const stageId = typeof value.stageId === 'string' ? value.stageId : getLegacyStageId(value.stage)
   const noteEntries = mapNotes(value.noteEntries)
 
   return {
@@ -147,12 +151,19 @@ function mapApplication(id: string, value: Record<string, unknown>): Application
 function serializeHistory(history: StageHistoryEntry[]) {
   return history.map((entry) => {
     const recordedAt = new Date(entry.recordedAt)
-    if (Number.isNaN(recordedAt.getTime())) throw new Error('The stage history contains an invalid timestamp.')
+    if (!entry.stageId || !entry.stage || Number.isNaN(recordedAt.getTime())) {
+      throw new Error('The stage history contains invalid data.')
+    }
     return {
       id: entry.id,
       stage: entry.stage,
-      stageId: getStageId(entry.stage),
+      stageId: entry.stageId,
       recordedAt: Timestamp.fromDate(recordedAt),
+      ...(entry.kind === 'administrative-reassignment' ? {
+        kind: entry.kind,
+        previousStage: entry.previousStage || '',
+        previousStageId: entry.previousStageId || '',
+      } : {}),
     }
   })
 }
@@ -179,42 +190,48 @@ export function subscribeToApplications(
 }
 
 export async function createApplication(uid: string, input: ApplicationInput): Promise<string> {
-  const stageId = getStageId(input.stage)
+  const database = getFirestoreDatabase()
+  const boardReference = getBoardConfigurationReference(uid)
+  const applicationReference = doc(getApplicationsCollection(uid))
   const now = Timestamp.now()
   const company = input.company.trim()
-  const data = {
-    company,
-    role: input.role.trim(),
-    location: input.location.trim(),
-    stage: input.stage,
-    stageId,
-    isArchived: false,
-    archivedAt: null,
-    archiveToken: null,
-    restoreToken: null,
-    date: input.date || null,
-    jobPostingUrl: input.jobPostingUrl || null,
-    description: input.description || null,
-    deadline: null,
-    deadlineAt: null,
-    notes: 0,
-    noteEntries: [],
-    stageHistory: [{
-      id: crypto.randomUUID(),
-      stage: input.stage,
-      stageId,
-      recordedAt: now,
-    }],
-    logo: company.charAt(0).toUpperCase(),
-    tone: 'blue',
-    salary: input.salary || null,
-    type: input.type || null,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  }
-
-  const created = await addDoc(getApplicationsCollection(uid), data)
-  return created.id
+  await runTransaction(database, async (transaction) => {
+    const boardSnapshot = await transaction.get(boardReference)
+    if (!boardSnapshot.exists()) throw new Error('The hiring board is still initializing. Try again shortly.')
+    const stage = (boardSnapshot.data().stagesById as Record<string, { name?: unknown }>)[input.stageId]
+    if (!stage || typeof stage.name !== 'string') throw new Error('Select a hiring stage that still exists.')
+    transaction.set(applicationReference, {
+      company,
+      role: input.role.trim(),
+      location: input.location.trim(),
+      stage: stage.name,
+      stageId: input.stageId,
+      isArchived: false,
+      archivedAt: null,
+      archiveToken: null,
+      restoreToken: null,
+      date: input.date || null,
+      jobPostingUrl: input.jobPostingUrl || null,
+      description: input.description || null,
+      deadline: null,
+      deadlineAt: null,
+      notes: 0,
+      noteEntries: [],
+      stageHistory: [{
+        id: crypto.randomUUID(),
+        stage: stage.name,
+        stageId: input.stageId,
+        recordedAt: now,
+      }],
+      logo: company.charAt(0).toUpperCase(),
+      tone: 'blue',
+      salary: input.salary || null,
+      type: input.type || null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  })
+  return applicationReference.id
 }
 
 export async function updateApplication(uid: string, id: string, input: ApplicationUpdate): Promise<void> {
@@ -228,6 +245,7 @@ export async function updateApplication(uid: string, id: string, input: Applicat
     type: input.type || null,
     salary: input.salary || null,
     logo: input.company.trim().charAt(0).toUpperCase(),
+    restoreToken: null,
     updatedAt: serverTimestamp(),
   })
 }
@@ -235,21 +253,47 @@ export async function updateApplication(uid: string, id: string, input: Applicat
 export async function updateApplicationStage(
   uid: string,
   id: string,
-  stage: string,
+  stageId: string,
   history: StageHistoryEntry[],
   applicationDate?: string | null,
+  expectedCurrentStageId?: string,
+  expectedHistoryEntryId?: string,
 ): Promise<void> {
-  await updateDoc(doc(getApplicationsCollection(uid), id), {
-    stage,
-    stageId: getStageId(stage),
-    stageHistory: serializeHistory(history),
-    ...(applicationDate !== undefined ? { date: applicationDate } : {}),
-    updatedAt: serverTimestamp(),
+  const database = getFirestoreDatabase()
+  const boardReference = getBoardConfigurationReference(uid)
+  const applicationReference = doc(getApplicationsCollection(uid), id)
+  await runTransaction(database, async (transaction) => {
+    const boardSnapshot = await transaction.get(boardReference)
+    const applicationSnapshot = await transaction.get(applicationReference)
+    if (!boardSnapshot.exists()) throw new Error('The hiring board is still initializing. Try again shortly.')
+    if (!applicationSnapshot.exists()) throw new Error('This application no longer exists.')
+    const stage = (boardSnapshot.data().stagesById as Record<string, { name?: unknown }>)[stageId]
+    if (!stage || typeof stage.name !== 'string') throw new Error('Select a hiring stage that still exists.')
+    const current = applicationSnapshot.data()
+    if (expectedCurrentStageId !== undefined && current.stageId !== expectedCurrentStageId) {
+      throw new Error('This application changed before the operation completed. Refresh and try again.')
+    }
+    if (expectedHistoryEntryId !== undefined
+      && (!Array.isArray(current.stageHistory)
+        || current.stageHistory.at(-1)?.id !== expectedHistoryEntryId)) {
+      throw new Error('This application changed after the original stage movement. Refresh and try again.')
+    }
+    if (history.at(-1)?.stageId !== stageId) {
+      throw new Error('The application history does not match the selected hiring stage.')
+    }
+    transaction.update(applicationReference, {
+      stage: stage.name,
+      stageId,
+      stageHistory: serializeHistory(history),
+      ...(applicationDate !== undefined ? { date: applicationDate } : {}),
+      restoreToken: null,
+      updatedAt: serverTimestamp(),
+    })
   })
 }
 
 export async function archiveApplication(uid: string, id: string, expectedRestoreToken?: string): Promise<string> {
-  const database = getFirestore()
+  const database = getFirestoreDatabase()
   const applicationRef = doc(getApplicationsCollection(uid), id)
   const archiveToken = crypto.randomUUID()
 
@@ -278,13 +322,23 @@ export async function archiveApplication(uid: string, id: string, expectedRestor
   return archiveToken
 }
 
-export async function restoreApplication(uid: string, id: string, expectedArchiveToken?: string): Promise<string> {
-  const database = getFirestore()
+export async function restoreApplication(
+  uid: string,
+  id: string,
+  expectedArchiveToken?: string,
+  replacementStageId?: string,
+): Promise<string> {
+  const database = getFirestoreDatabase()
   const applicationRef = doc(getApplicationsCollection(uid), id)
+  const boardReference = getBoardConfigurationReference(uid)
   const restoreToken = crypto.randomUUID()
 
   await runTransaction(database, async (transaction) => {
+    const boardSnapshot = await transaction.get(boardReference)
     const snapshot = await transaction.get(applicationRef)
+    if (!boardSnapshot.exists()) {
+      throw new ArchiveOperationError('stage-deleted', 'The hiring board is still initializing. Try again shortly.')
+    }
     if (!snapshot.exists()) {
       throw new ArchiveOperationError('application-not-found', 'This application could not be found. Refresh the archive and try again.')
     }
@@ -297,11 +351,39 @@ export async function restoreApplication(uid: string, id: string, expectedArchiv
       throw new ArchiveOperationError('archive-changed', 'This application was archived again after the Undo action. Refresh the archive and try again.')
     }
 
+    const configuration = boardSnapshot.data()
+    const stageId = typeof replacementStageId === 'string' ? replacementStageId : data.stageId
+    const stage = (configuration.stagesById as Record<string, { name?: unknown }>)[stageId]
+    if (!stage || typeof stage.name !== 'string') {
+      if (!replacementStageId) {
+        throw new ArchiveOperationError('stage-deleted', 'This application’s original stage was deleted. Choose a replacement stage before restoring it.')
+      }
+      throw new ArchiveOperationError('stage-deleted', 'Choose a hiring stage that still exists.')
+    }
+
+    const stageHistory = Array.isArray(data.stageHistory) ? data.stageHistory : []
+    if (stageId !== data.stageId) {
+      if (stageHistory.length >= 100) {
+        throw new ArchiveOperationError('stage-deleted', 'This application’s history is full. Remove timeline entries before restoring it to another stage.')
+      }
+      const previousStage = (configuration.retiredStagesById as Record<string, { name?: unknown }>)[data.stageId]
+      stageHistory.push({
+        id: crypto.randomUUID(),
+        stage: stage.name,
+        stageId,
+        recordedAt: Timestamp.now(),
+        kind: 'administrative-reassignment',
+        previousStage: typeof previousStage?.name === 'string' ? previousStage.name : data.stage,
+        previousStageId: data.stageId,
+      })
+    }
+
     transaction.update(applicationRef, {
       isArchived: false,
       archivedAt: null,
       archiveToken: null,
       restoreToken,
+      ...(stageId !== data.stageId ? { stage: stage.name, stageId, stageHistory } : {}),
       updatedAt: serverTimestamp(),
     })
   })
@@ -320,7 +402,7 @@ export async function permanentlyDeleteApplications(uid: string, ids: string[]):
     throw new ArchiveOperationError('too-many-applications', `Delete no more than ${maxApplicationsPerDelete} applications at a time.`)
   }
 
-  const database = getFirestore()
+  const database = getFirestoreDatabase()
   const applications = getApplicationsCollection(uid)
   const applicationRefs = uniqueIds.map((id) => doc(applications, id))
 
@@ -381,7 +463,7 @@ async function updateNotesTransaction(
   applicationId: string,
   updateNotes: (notes: NoteEntry[]) => NoteEntry[] | null,
 ): Promise<boolean> {
-  const database = getFirestore()
+  const database = getFirestoreDatabase()
   const applicationRef = getNoteDocument(uid, applicationId)
 
   return runTransaction(database, async (transaction) => {
@@ -396,6 +478,7 @@ async function updateNotesTransaction(
     transaction.update(applicationRef, {
       noteEntries: serializeNotes(nextNotes),
       notes: nextNotes.length,
+      restoreToken: null,
       updatedAt: serverTimestamp(),
     })
     return true

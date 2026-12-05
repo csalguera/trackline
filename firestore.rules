@@ -5,7 +5,7 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == uid;
     }
 
-    function validStage(stageId, stage) {
+    function validLegacyStage(stageId, stage) {
       return (stageId == 'interested' && stage == 'Interested')
         || (stageId == 'applied' && stage == 'Applied')
         || (stageId == 'phone-screen' && stage == 'Phone Screen')
@@ -13,6 +13,77 @@ service cloud.firestore {
         || (stageId == 'interview' && stage == 'Interview')
         || (stageId == 'final-interview' && stage == 'Final Interview')
         || (stageId == 'offer' && stage == 'Offer');
+    }
+
+    function validBoardConfiguration(data) {
+      return data.keys().hasOnly([
+          'columns', 'activeColumnIds', 'stagesById', 'retiredStagesById',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'columns', 'activeColumnIds', 'stagesById', 'retiredStagesById',
+          'createdAt', 'updatedAt'
+        ])
+        && data.columns is list
+        && data.columns.size() >= 2
+        && data.columns.size() <= 50
+        && data.columns[0].id == 'column-interested'
+        && data.columns[0].foundationalStageId == 'interested'
+        && data.columns[1].id == 'column-applied'
+        && data.columns[1].foundationalStageId == 'applied'
+        && data.activeColumnIds is list
+        && data.activeColumnIds.size() == data.columns.size()
+        && data.activeColumnIds.hasAll(['column-interested', 'column-applied'])
+        && data.stagesById is map
+        && data.stagesById.keys().size() >= 2
+        && data.stagesById.keys().size() <= 100
+        && data.stagesById.keys().hasAll(['interested', 'applied'])
+        && data.stagesById.interested.name is string
+        && data.stagesById.interested.name.size() > 0
+        && data.stagesById.interested.columnId == 'column-interested'
+        && data.stagesById.interested.submitted == false
+        && data.stagesById.applied.name is string
+        && data.stagesById.applied.name.size() > 0
+        && data.stagesById.applied.columnId == 'column-applied'
+        && data.stagesById.applied.submitted == true
+        && data.retiredStagesById is map
+        && data.retiredStagesById.keys().size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function configuredStage(uid, stageId) {
+      let board = getAfter(/databases/$(database)/documents/users/$(uid)/settings/board);
+      return exists(/databases/$(database)/documents/users/$(uid)/settings/board)
+        && board.data.stagesById is map
+        && board.data.stagesById.keys().hasAny([stageId])
+        && board.data.stagesById.get(stageId, {}).id == stageId
+        && board.data.stagesById.get(stageId, {}).name is string
+        && board.data.stagesById.get(stageId, {}).name.size() > 0
+        && board.data.stagesById.get(stageId, {}).name.size() <= 60
+        && board.data.stagesById.get(stageId, {}).columnId is string
+        && board.data.stagesById.get(stageId, {}).submitted is bool
+        && board.data.stagesById.get(stageId, {}).color in [
+          'amber', 'blue', 'coral', 'cyan', 'green', 'indigo',
+          'rose', 'slate', 'teal', 'violet'
+        ]
+        && board.data.activeColumnIds.hasAny([
+          board.data.stagesById.get(stageId, {}).columnId
+        ]);
+    }
+
+    function retiredStage(uid, stageId) {
+      let board = getAfter(/databases/$(database)/documents/users/$(uid)/settings/board);
+      return exists(/databases/$(database)/documents/users/$(uid)/settings/board)
+        && board.data.retiredStagesById is map
+        && board.data.retiredStagesById.keys().hasAny([stageId]);
+    }
+
+    function validStage(uid, stageId, stage, allowRetired) {
+      let board = getAfter(/databases/$(database)/documents/users/$(uid)/settings/board);
+      return exists(/databases/$(database)/documents/users/$(uid)/settings/board)
+        ? (configuredStage(uid, stageId) || (allowRetired && retiredStage(uid, stageId)))
+        : validLegacyStage(stageId, stage);
     }
 
     function validOptionalText(value, maxLength) {
@@ -54,12 +125,20 @@ service cloud.firestore {
       return archiveStateUnchanged()
         || (
           resource.data.get('isArchived', false) == false
+          && request.resource.data.get('isArchived', false) == false
+          && resource.data.get('archivedAt', null) == request.resource.data.get('archivedAt', null)
+          && resource.data.get('archiveToken', null) == request.resource.data.get('archiveToken', null)
+          && request.resource.data.get('restoreToken', null) == null
+        )
+        || (
+          resource.data.get('isArchived', false) == false
           && request.resource.data.get('isArchived', false) == true
           && request.resource.data.get('archivedAt', null) == request.time
           && request.resource.data.get('archiveToken', null) is string
           && request.resource.data.get('archiveToken', '').size() > 0
           && request.resource.data.get('archiveToken', '').size() <= 100
           && request.resource.data.get('restoreToken', null) == null
+          && request.resource.data.stageId == resource.data.stageId
         )
         || (
           resource.data.get('isArchived', false) == true
@@ -72,7 +151,7 @@ service cloud.firestore {
         );
     }
 
-    function validApplication(data) {
+    function validApplication(data, uid, allowRetiredStage) {
       return data.keys().hasOnly([
           'company', 'role', 'location', 'stage', 'stageId', 'date',
           'jobPostingUrl', 'description', 'deadline', 'deadlineAt',
@@ -95,8 +174,10 @@ service cloud.firestore {
         && data.location is string
         && data.location.size() <= 200
         && data.stage is string
+        && data.stage.size() > 0
+        && data.stage.size() <= 60
         && data.stageId is string
-        && validStage(data.stageId, data.stage)
+        && validStage(uid, data.stageId, data.stage, allowRetiredStage)
         && (data.date == null || (data.date is string && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))
         && (data.jobPostingUrl == null || (
           data.jobPostingUrl is string
@@ -113,8 +194,6 @@ service cloud.firestore {
         && data.stageHistory is list
         && data.stageHistory.size() > 0
         && data.stageHistory.size() <= 100
-        && data.stageHistory[data.stageHistory.size() - 1].stageId == data.stageId
-        && data.stageHistory[data.stageHistory.size() - 1].stage == data.stage
         && data.stageHistory[data.stageHistory.size() - 1].recordedAt is timestamp
         && data.logo is string
         && data.tone is string
@@ -164,10 +243,22 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
     }
 
+    match /users/{uid}/settings/board {
+      allow read: if ownsUserData(uid);
+      allow create: if ownsUserData(uid)
+        && validBoardConfiguration(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if ownsUserData(uid)
+        && validBoardConfiguration(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+    }
+
     match /users/{uid}/applications/{applicationId} {
       allow read: if ownsUserData(uid);
       allow create: if ownsUserData(uid)
-        && validApplication(request.resource.data)
+        && validApplication(request.resource.data, uid, false)
         && request.resource.data.isArchived == false
         && request.resource.data.archivedAt == null
         && request.resource.data.archiveToken == null
@@ -175,7 +266,12 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if ownsUserData(uid)
-        && validApplication(request.resource.data)
+        && validApplication(
+          request.resource.data,
+          uid,
+          request.resource.data.get('isArchived', false) == true
+            && request.resource.data.stageId == resource.data.stageId
+        )
         && validArchiveTransition()
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.updatedAt == request.time;

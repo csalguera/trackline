@@ -59,6 +59,27 @@ function userSettingsData(overrides = {}) {
   }
 }
 
+function boardConfigurationData(overrides = {}) {
+  const columns = [
+    { id: 'column-interested', order: 0, foundationalStageId: 'interested' },
+    { id: 'column-applied', order: 1, foundationalStageId: 'applied' },
+    { id: 'column-review', order: 2 },
+  ]
+  return {
+    columns,
+    activeColumnIds: columns.map((column) => column.id),
+    stagesById: {
+      interested: { id: 'interested', name: 'Interested', color: 'slate', columnId: 'column-interested', submitted: false },
+      applied: { id: 'applied', name: 'Applied', color: 'blue', columnId: 'column-applied', submitted: true },
+      review: { id: 'review', name: 'Review', color: 'violet', columnId: 'column-review', submitted: true },
+    },
+    retiredStagesById: {},
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  }
+}
+
 function assertArchived(application) {
   if (application.isArchived !== true || !(application.archivedAt instanceof Timestamp)
     || typeof application.archiveToken !== 'string') {
@@ -130,6 +151,58 @@ test('preferences are isolated to the authenticated owner', async (testEnvironme
     goalsEnabled: true,
     updatedAt: serverTimestamp(),
   }))
+})
+
+test('owners can persist custom board configuration and create applications in configured stages', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const board = doc(alice, settingsPath('alice', 'board'))
+  await assertSucceeds(setDoc(board, boardConfigurationData()))
+
+  const application = doc(alice, applicationPath('alice'))
+  await assertSucceeds(setDoc(application, applicationData({
+    stage: 'Review',
+    stageId: 'review',
+    stageHistory: [{
+      id: 'created',
+      stage: 'Review',
+      stageId: 'review',
+      recordedAt: Timestamp.now(),
+    }],
+  })))
+
+  const bob = testEnvironment.authenticatedContext('bob').firestore()
+  await assertFails(getDoc(doc(bob, settingsPath('alice', 'board'))))
+  await assertFails(updateDoc(doc(bob, settingsPath('alice', 'board')), {
+    updatedAt: serverTimestamp(),
+  }))
+})
+
+test('active application changes may invalidate restoration undo tokens without changing archive state', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const application = doc(alice, applicationPath('alice'))
+  await assertSucceeds(setDoc(application, applicationData()))
+  await assertSucceeds(updateDoc(application, {
+    isArchived: true,
+    archivedAt: serverTimestamp(),
+    archiveToken: 'archive-operation',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(updateDoc(application, {
+    isArchived: false,
+    archivedAt: null,
+    archiveToken: null,
+    restoreToken: 'restore-operation',
+    updatedAt: serverTimestamp(),
+  }))
+
+  await assertSucceeds(updateDoc(application, {
+    restoreToken: null,
+    updatedAt: serverTimestamp(),
+  }))
+  const updated = (await getDoc(application)).data()
+  if (updated.restoreToken !== null || updated.isArchived !== false) {
+    throw new Error('Invalidating a stale restore token changed the application archive state.')
+  }
 })
 
 test('preference rules reject invalid values, unsupported fields, and client timestamps', async (testEnvironment) => {

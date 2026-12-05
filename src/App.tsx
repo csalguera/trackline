@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SetStateAction } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './components/Icon'
-import { getStageIndex, getStageId, stages } from './data/prototype'
+import { BoardManagementDialogs, type BoardManagementRequest } from './components/BoardManagementDialogs'
+import { useBoardConfiguration } from './hooks/useBoardConfiguration'
+import { getStagesForColumn, getStageColorStyle } from './utils/boardConfiguration.mjs'
+import { getBoardConfigurationErrorMessage } from './services/boardConfigurationService'
 import { commonTimeZones } from './data/timezones'
 import { useDismissibleMenu } from './hooks/useDismissibleMenu'
 import { useSingleColumnBoard } from './hooks/useSingleColumnBoard'
@@ -10,6 +13,7 @@ import { useApplications } from './hooks/useApplications'
 import { useUserSettings } from './hooks/useUserSettings'
 import { useCurrentCalendarDate } from './hooks/useCurrentCalendarDate'
 import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } from './types/application'
+import type { BoardConfiguration, BoardColumn, HiringStage } from './types/board'
 import type { UserPreferencesSnapshot, UserPreferencesUpdate } from './types/userSettings'
 import type { User } from 'firebase/auth'
 import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
@@ -47,6 +51,7 @@ function App() {
 function AuthenticatedApp({ user }: { user: User }) {
   const { error: authError, isSwitchingAccount, isSigningOut, signOut, switchGoogleAccount } = useAuth()
   const applicationStore = useApplications(user.uid)
+  const boardStore = useBoardConfiguration(user.uid)
   const userSettingsStore = useUserSettings(user.uid)
   const {
     applications,
@@ -63,6 +68,8 @@ function AuthenticatedApp({ user }: { user: User }) {
     permanentlyDeleteMany: deleteArchivedApplications,
     retry: retryApplications,
   } = applicationStore
+  const configuration = boardStore.configuration
+  const boardStages = useMemo(() => Object.values(configuration?.stagesById || {}), [configuration])
   const [page, setPage] = useState<Page>('board')
   const archiveWrites = useRef(new Set<string>())
   const [pendingArchiveIds, setPendingArchiveIds] = useState<Set<string>>(new Set())
@@ -79,10 +86,19 @@ function AuthenticatedApp({ user }: { user: User }) {
   const toastTimer = useRef<number | null>(null)
   const [undoApplication, setUndoApplication] = useState<Application | null>(null)
   const [undoAction, setUndoAction] = useState<UndoAction | null>(null)
+  const [undoExpectedState, setUndoExpectedState] = useState<{ stageId: string; historyEntryId: string } | null>(null)
   const [isUndoing, setIsUndoing] = useState(false)
   const undoInProgress = useRef(false)
-  const [backwardMove, setBackwardMove] = useState<{ app: Application; destination: string; nextHistory: StageHistoryEntry[]; removed: StageHistoryEntry[] } | null>(null)
   const [stageRemoval, setStageRemoval] = useState<{ app: Application; entry: StageHistoryEntry } | null>(null)
+  const [boardManagement, setBoardManagement] = useState<BoardManagementRequest | null>(null)
+  const [restoreStageSelection, setRestoreStageSelection] = useState<{
+    applications: Application[]
+    selected: Record<string, string>
+    pendingIds: string[]
+    index: number
+    restoreAll: boolean
+  } | null>(null)
+  const [hiddenStageIds, setHiddenStageIds] = useState<Set<string>>(new Set())
   const [mobileNav, setMobileNav] = useState(false)
   const preferences = userSettingsStore.preferences
   const goalsEnabled = preferences?.goalsEnabled ?? DEFAULT_USER_PREFERENCES.goalsEnabled
@@ -92,15 +108,15 @@ function AuthenticatedApp({ user }: { user: User }) {
   const timeZone = timeZoneMode === 'manual' && manualTimeZone ? manualTimeZone : detectBrowserTimeZone()
   const today = useCurrentCalendarDate(timeZone)
   const goalProgress = useMemo(
-    () => calculateDailyApplicationProgress(applications, today, goalTarget),
-    [applications, today, goalTarget],
+    () => calculateDailyApplicationProgress(applications, today, goalTarget, boardStages),
+    [applications, today, goalTarget, boardStages],
   )
   const goalStatus = userSettingsStore.loading
     ? 'loading'
     : userSettingsStore.error || !preferences
       ? 'unavailable'
       : 'ready'
-  const [addStage, setAddStage] = useState('Interested')
+  const [addStage, setAddStage] = useState('interested')
   const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
 
@@ -108,7 +124,12 @@ function AuthenticatedApp({ user }: { user: User }) {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
   }, [])
 
-  const visibleApplications = applications
+  const visibleApplications = useMemo(() => applications.map((application) => ({
+    ...application,
+    stage: configuration?.stagesById[application.stageId]?.name
+      || configuration?.retiredStagesById[application.stageId]?.name
+      || application.stage,
+  })), [applications, configuration])
   const activeApplications = useMemo(
     () => visibleApplications.filter((app) => !app.isArchived),
     [visibleApplications],
@@ -119,11 +140,19 @@ function AuthenticatedApp({ user }: { user: User }) {
       .sort((left, right) => Date.parse(right.archivedAt || '') - Date.parse(left.archivedAt || '')),
     [visibleApplications],
   )
+  const activeStageIds = useMemo(() => new Set(boardStages.map((stage) => stage.id)), [boardStages])
+  const visibleHiddenStageIds = useMemo(
+    () => new Set([...hiddenStageIds].filter((stageId) => activeStageIds.has(stageId))),
+    [hiddenStageIds, activeStageIds],
+  )
+  const effectiveFilterStage = filterStage === 'All stages' || activeStageIds.has(filterStage)
+    ? filterStage
+    : 'All stages'
   const filtered = useMemo(() => activeApplications.filter((app) => {
     const matchesQuery = `${app.company} ${app.role} ${app.location}`.toLowerCase().includes(query.toLowerCase())
-    return matchesQuery && (filterStage === 'All stages' || app.stage === filterStage)
-  }), [activeApplications, query, filterStage])
-  const availableStages = useMemo(() => Array.from(new Set([...stages, ...activeApplications.map((app) => app.stage)])), [activeApplications])
+    return matchesQuery && (effectiveFilterStage === 'All stages' || app.stageId === effectiveFilterStage)
+  }), [activeApplications, query, effectiveFilterStage])
+  const availableStages = boardStages
 
   const dismissToast = () => {
     if (toastTimer.current !== null) {
@@ -133,20 +162,29 @@ function AuthenticatedApp({ user }: { user: User }) {
     setToast('')
     setUndoApplication(null)
     setUndoAction(null)
+    setUndoExpectedState(null)
   }
 
-  const notify = (message: string, undo: Application | null = null, isError = false, onUndo?: () => Promise<string>) => {
+  const notify = (
+    message: string,
+    undo: Application | null = null,
+    isError = false,
+    onUndo?: () => Promise<string>,
+    expectedState: { stageId: string; historyEntryId: string } | null = null,
+  ) => {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
     setToast(message)
     setToastIsError(isError)
     setUndoApplication(undo)
     setUndoAction(createUndoActionStateUpdater(onUndo))
+    setUndoExpectedState(expectedState)
     const timer = window.setTimeout(() => {
       if (toastTimer.current !== timer) return
       toastTimer.current = null
       setToast('')
       setUndoApplication(null)
       setUndoAction(null)
+      setUndoExpectedState(null)
     }, 3500)
     toastTimer.current = timer
   }
@@ -175,11 +213,18 @@ function AuthenticatedApp({ user }: { user: User }) {
     setModal('details')
   }
 
-  const persistStageChange = async (id: string, stage: string, history: StageHistoryEntry[], applicationDate?: string | null) => {
+  const persistStageChange = async (
+    id: string,
+    stageId: string,
+    history: StageHistoryEntry[],
+    applicationDate?: string | null,
+    expectedCurrentStageId?: string,
+    expectedHistoryEntryId?: string,
+  ) => {
     if (stageWrites.current.has(id)) return false
     stageWrites.current.add(id)
     try {
-      await updateApplicationStage(id, stage, history, applicationDate)
+      await updateApplicationStage(id, stageId, history, applicationDate, expectedCurrentStageId, expectedHistoryEntryId)
       return true
     } catch (error) {
       notify(getApplicationErrorMessage(error), null, true)
@@ -189,56 +234,47 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }
 
-  const createStageEntry = (stage: string): StageHistoryEntry => ({
-    id: crypto.randomUUID(),
-    stage,
-    stageId: getStageId(stage),
-    recordedAt: new Date().toISOString(),
-  })
+  const createStageEntry = (stageId: string): StageHistoryEntry | null => {
+    const stage = configuration?.stagesById[stageId]
+    if (!stage) return null
+    return {
+      id: crypto.randomUUID(),
+      stage: stage.name,
+      stageId,
+      recordedAt: new Date().toISOString(),
+      kind: 'transition',
+    }
+  }
 
-  const moveApp = (id: string, stage: string) => {
-    const app = applications.find((item) => item.id === id)
-    if (!app || app.stage === stage) return
+  const moveApp = (id: string, stageId: string) => {
+    const app = activeApplications.find((item) => item.id === id)
+    const destination = configuration?.stagesById[stageId]
+    if (!app || !destination || app.stageId === stageId) return
     setDragged(null)
-    const currentIndex = getStageIndex(app.stageId)
-    const destinationId = getStageId(stage)
-    const destinationIndex = getStageIndex(destinationId)
-    if (currentIndex < 0 || destinationIndex < 0) return
     const history = getStageHistory(app)
     const applicationDate = getApplicationDateForStageChange(
       app.stageId,
-      destinationId,
+      stageId,
       app.date,
       getCalendarDate(new Date(), timeZone),
+      boardStages,
     )
-
-    if (destinationIndex < currentIndex) {
-      const existingDestination = history.map((entry) => entry.stage).lastIndexOf(stage)
-      let nextHistory: StageHistoryEntry[]
-      if (existingDestination >= 0) {
-        nextHistory = history.slice(0, existingDestination + 1)
-      } else {
-        const firstLaterStage = history.findIndex((entry) => getStageIndex(entry.stageId) > destinationIndex)
-        const retained = firstLaterStage >= 0 ? history.slice(0, firstLaterStage) : history
-        nextHistory = [...retained, createStageEntry(stage)]
+    const entry = createStageEntry(stageId)
+    if (!entry) return
+    const nextHistory = [...history, entry]
+    void persistStageChange(id, stageId, nextHistory, applicationDate, app.stageId).then((saved) => {
+      if (saved) {
+        setHiddenStageIds((current) => {
+          const next = new Set(current)
+          next.delete(stageId)
+          return next
+        })
+        notify(`Application moved to ${destination.name}`, app, false, undefined, {
+          stageId,
+          historyEntryId: entry.id,
+        })
       }
-      const retainedIds = new Set(nextHistory.map((entry) => entry.id))
-      setBackwardMove({ app, destination: stage, nextHistory, removed: history.filter((entry) => !retainedIds.has(entry.id)) })
-      return
-    }
-
-    void persistStageChange(id, stage, [...history, createStageEntry(stage)], applicationDate).then((saved) => {
-      if (saved) notify(`Application moved to ${stage}`, app)
     })
-  }
-
-  const confirmBackwardMove = async () => {
-    if (!backwardMove) return
-    const saved = await persistStageChange(backwardMove.app.id, backwardMove.destination, backwardMove.nextHistory)
-    if (saved) {
-      notify(`Application moved back to ${backwardMove.destination}`, backwardMove.app)
-      setBackwardMove(null)
-    }
   }
 
   const saveNote = async (applicationId: string, note: { id?: string; title?: string; body: string }) => {
@@ -265,12 +301,26 @@ function AuthenticatedApp({ user }: { user: User }) {
 
   const confirmStageRemoval = async () => {
     if (!stageRemoval) return
-    const history = getStageHistory(stageRemoval.app).filter((entry) => entry.id !== stageRemoval.entry.id)
+    const previousHistory = getStageHistory(stageRemoval.app)
+    const previousCurrent = previousHistory.at(-1)
+    const history = previousHistory.filter((entry) => entry.id !== stageRemoval.entry.id)
     if (history.length === 0) return
-    const destination = history.at(-1)!.stage
-    const saved = await persistStageChange(stageRemoval.app.id, destination, history)
+    const destination = stageRemoval.entry.id === previousCurrent?.id
+      ? history.at(-1)!
+      : previousCurrent!
+    const saved = await persistStageChange(
+      stageRemoval.app.id,
+      destination.stageId,
+      history,
+      undefined,
+      stageRemoval.app.stageId,
+      previousCurrent?.id,
+    )
     if (saved) {
-      notify(`${stageRemoval.entry.stage} removed from timeline`, stageRemoval.app)
+      notify(`${stageRemoval.entry.stage} removed from timeline`, stageRemoval.app, false, undefined, {
+        stageId: destination.stageId,
+        historyEntryId: history.at(-1)!.id,
+      })
       setStageRemoval(null)
     }
   }
@@ -285,9 +335,11 @@ function AuthenticatedApp({ user }: { user: User }) {
       } else if (undoApplication) {
         const saved = await persistStageChange(
           undoApplication.id,
-          undoApplication.stage,
+          undoApplication.stageId,
           getStageHistory(undoApplication),
           undoApplication.date ?? null,
+          undoExpectedState?.stageId,
+          undoExpectedState?.historyEntryId,
         )
         if (saved) notify('Application move undone')
       }
@@ -339,37 +391,16 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }
 
-  const restoreApp = async (id: string) => {
-    const app = archivedApplications.find((item) => item.id === id)
-    if (!app || !beginArchiveWrite(id)) return
-    try {
-      const restoreToken = await restoreApplication(id)
-      setArchiveSelection((ids) => ids.filter((selectedId) => selectedId !== id))
-      notify(`${app.company} restored`, null, false, async () => {
-        if (!beginArchiveWrite(id)) throw new Error('This application is already being updated.')
-        try {
-          await archiveApplication(id, restoreToken)
-          return `${app.company} restoration undone`
-        } finally {
-          finishArchiveWrite(id)
-        }
-      })
-    } catch (error) {
-      notify(getArchiveErrorMessage(error), null, true)
-    } finally {
-      finishArchiveWrite(id)
-    }
-  }
-
-  const restoreMany = async (ids: string[], restoreAll = false) => {
-    const selectedApps = Array.from(new Set(ids))
-      .map((id) => archivedApplications.find((app) => app.id === id))
-      .filter((app): app is Application => Boolean(app))
+  const performRestoreBatch = async (
+    selectedApps: Application[],
+    stageDestinations: Record<string, string>,
+    restoreAll = false,
+  ) => {
     if (selectedApps.length === 0) return
     const results = await Promise.all(selectedApps.map(async (app) => {
       if (!beginArchiveWrite(app.id)) return { app, restoreToken: null, error: new Error('This application is already being updated.') }
       try {
-        const restoreToken = await restoreApplication(app.id)
+        const restoreToken = await restoreApplication(app.id, undefined, stageDestinations[app.id])
         return { app, restoreToken, error: null }
       } catch (error) {
         return { app, restoreToken: null, error }
@@ -380,6 +411,10 @@ function AuthenticatedApp({ user }: { user: User }) {
     const restoredIds = new Set(results.filter((result) => !result.error).map(({ app }) => app.id))
     if (restoredIds.size) {
       setArchiveSelection((selection) => selection.filter((id) => !restoredIds.has(id)))
+      const restoredStageIds = new Set(results
+        .filter((result) => !result.error)
+        .map(({ app }) => stageDestinations[app.id] || app.stageId))
+      setHiddenStageIds((current) => new Set([...current].filter((stageId) => !restoredStageIds.has(stageId))))
     }
     const failures = results.filter((result) => result.error)
     if (restoredIds.size === 0) {
@@ -422,6 +457,33 @@ function AuthenticatedApp({ user }: { user: User }) {
     })
   }
 
+  const requestRestore = async (selectedApps: Application[], restoreAll = false) => {
+    if (selectedApps.length === 0) return
+    const pendingIds = selectedApps
+      .filter((app) => !configuration?.stagesById[app.stageId])
+      .map((app) => app.id)
+    if (pendingIds.length > 0) {
+      const selected = Object.fromEntries(selectedApps
+        .filter((app) => configuration?.stagesById[app.stageId])
+        .map((app) => [app.id, app.stageId]))
+      setRestoreStageSelection({ applications: selectedApps, selected, pendingIds, index: 0, restoreAll })
+      return
+    }
+    await performRestoreBatch(selectedApps, {}, restoreAll)
+  }
+
+  const restoreApp = async (id: string) => {
+    const app = archivedApplications.find((item) => item.id === id)
+    if (app) await requestRestore([app])
+  }
+
+  const restoreMany = async (ids: string[], restoreAll = false) => {
+    const selectedApps = Array.from(new Set(ids))
+      .map((id) => archivedApplications.find((app) => app.id === id))
+      .filter((app): app is Application => Boolean(app))
+    await requestRestore(selectedApps, restoreAll)
+  }
+
   const permanentlyDeleteArchivedApps = async (ids: string[]) => {
     const uniqueIds = Array.from(new Set(ids))
     const apps = uniqueIds.map((id) => archivedApplications.find((item) => item.id === id))
@@ -445,8 +507,8 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }
 
-  const openAddApplication = (stage = 'Interested') => {
-    setAddStage(stage)
+  const openAddApplication = (stageId = 'interested') => {
+    setAddStage(stageId)
     setModal('add')
   }
 
@@ -460,10 +522,13 @@ function AuthenticatedApp({ user }: { user: User }) {
   }
 
   const handleCreateApplication = async (input: ApplicationInput) => {
-    const date = getInitialApplicationDate(getStageId(input.stage), input.date, getCalendarDate(new Date(), timeZone))
-    await createApplication({ ...input, date })
+    const stage = configuration?.stagesById[input.stageId]
+    if (!stage) throw new Error('Select a hiring stage that still exists.')
+    const date = getInitialApplicationDate(input.stageId, input.date, getCalendarDate(new Date(), timeZone), boardStages)
+    await createApplication({ ...input, stage: stage.name, date })
     setModal(null)
-    notify(`${input.company} added to ${input.stage}`)
+    setHiddenStageIds((current) => { const next = new Set(current); next.delete(input.stageId); return next })
+    notify(`${input.company} added to ${stage.name}`)
   }
 
   const handleUpdateApplication = async (input: ApplicationInput) => {
@@ -474,10 +539,13 @@ function AuthenticatedApp({ user }: { user: User }) {
   }
 
   const handleQuickAdd = async (input: ApplicationInput) => {
-    const date = getInitialApplicationDate(getStageId(input.stage), input.date, getCalendarDate(new Date(), timeZone))
-    await createApplication({ ...input, date })
+    const stage = configuration?.stagesById[input.stageId]
+    if (!stage) throw new Error('Select a hiring stage that still exists.')
+    const date = getInitialApplicationDate(input.stageId, input.date, getCalendarDate(new Date(), timeZone), boardStages)
+    await createApplication({ ...input, stage: stage.name, date })
     setModal(null)
-    notify(`${input.company} added to ${input.stage}`)
+    setHiddenStageIds((current) => { const next = new Set(current); next.delete(input.stageId); return next })
+    notify(`${input.company} added to ${stage.name}`)
   }
 
   return (
@@ -510,17 +578,21 @@ function AuthenticatedApp({ user }: { user: User }) {
 
       <main className="main">
         {applicationsError ? <ApplicationsError message={getApplicationErrorMessage(applicationsError, 'load')} onRetry={retryApplications} /> :
-          isApplicationsLoading ? <LoadingScreen /> : <>
+          boardStore.error ? <ApplicationsError message={getBoardConfigurationErrorMessage(boardStore.error)} onRetry={boardStore.retry} /> :
+            isApplicationsLoading || boardStore.loading || !configuration ? <LoadingScreen /> : <>
         {page === 'board' && (
           <Dashboard
             applications={filtered}
             stageOptions={availableStages}
+            configuration={configuration}
+            hiddenStageIds={visibleHiddenStageIds}
+            setHiddenStageIds={setHiddenStageIds}
             timeZone={timeZone}
             query={query}
             setQuery={setQuery}
             filterOpen={filterOpen}
             setFilterOpen={setFilterOpen}
-            filterStage={filterStage}
+            filterStage={effectiveFilterStage}
             setFilterStage={setFilterStage}
             onAdd={() => openAddApplication()}
             onAddToStage={openAddApplication}
@@ -534,6 +606,7 @@ function AuthenticatedApp({ user }: { user: User }) {
             goalProgress={goalProgress}
             goalStatus={goalStatus}
             onConfigureGoals={openGoalSettings}
+            onBoardManagement={setBoardManagement}
           />
         )}
         {page === 'archive' && (
@@ -556,20 +629,36 @@ function AuthenticatedApp({ user }: { user: User }) {
               : <Settings
                 key={userSettingsStore.revision}
                 user={user}
-                applications={activeApplications}
+                applications={visibleApplications}
+                configuration={configuration}
                 preferences={preferences}
                 effectiveTimeZone={timeZone}
                 saving={userSettingsStore.saving}
                 onSave={saveUserPreferences}
                 notify={(message) => notify(message)}
+                onOpenBoardManagement={() => {
+                  setPage('board')
+                  setBoardManagement({ type: 'manage-columns' })
+                }}
               />
         )}
         </>}
       </main>
 
+      {configuration && <BoardManagementDialogs
+        uid={user.uid}
+        request={boardManagement}
+        configuration={configuration}
+        applications={visibleApplications}
+        onClose={() => setBoardManagement(null)}
+        onAddColumn={() => setBoardManagement({ type: 'add-column' })}
+        onSuccess={(message) => notify(message)}
+      />}
+
       {modal === 'details' && selected && (
         <DetailsModal
         app={visibleApplications.find((item) => item.id === selected.id) || selected}
+          configuration={configuration!}
           tab={detailTab}
           setTab={setDetailTab}
           onClose={() => setModal(null)}
@@ -586,6 +675,8 @@ function AuthenticatedApp({ user }: { user: User }) {
       )}
       {modal === 'add' && <ApplicationForm
         initialStage={addStage}
+        configuration={configuration!}
+        stageOptions={availableStages}
         onClose={() => setModal(null)}
         onQuick={() => { setImportStatus('idle'); setModal('quick') }}
         onSave={handleCreateApplication}
@@ -593,13 +684,32 @@ function AuthenticatedApp({ user }: { user: User }) {
       {modal === 'edit' && selected && <ApplicationForm
         application={visibleApplications.find((item) => item.id === selected.id) || selected}
         initialStage={selected.stage}
+        configuration={configuration!}
+        stageOptions={availableStages}
         onClose={() => setModal('details')}
         onSave={handleUpdateApplication}
       />}
       {modal === 'event' && selected && <EventModal app={selected} timeZone={timeZone} onClose={() => setModal('details')} onSave={() => { setModal('details'); notify('Calendar events are not saved in this version') }} />}
-      {modal === 'quick' && <QuickAdd status={importStatus} setStatus={setImportStatus} onClose={() => setModal(null)} onManual={() => setModal('add')} onSave={handleQuickAdd} />}
-      {backwardMove && <BackwardMoveDialog correction={backwardMove} onClose={() => setBackwardMove(null)} onConfirm={confirmBackwardMove} />}
+      {modal === 'quick' && <QuickAdd status={importStatus} setStatus={setImportStatus} stageOptions={availableStages} onClose={() => setModal(null)} onManual={() => setModal('add')} onSave={handleQuickAdd} />}
       {stageRemoval && <RemoveStageDialog stage={stageRemoval.entry.stage} onClose={() => setStageRemoval(null)} onConfirm={confirmStageRemoval} />}
+      {restoreStageSelection && <RestoreDestinationDialog
+        flow={restoreStageSelection}
+        stages={availableStages}
+        applications={restoreStageSelection.applications}
+        onSelect={(applicationId, stageId) => setRestoreStageSelection((current) => current
+          ? { ...current, selected: { ...current.selected, [applicationId]: stageId } }
+          : null)}
+        onNext={() => setRestoreStageSelection((current) => current
+          ? { ...current, index: Math.min(current.pendingIds.length, current.index + 1) }
+          : null)}
+        onCancel={() => setRestoreStageSelection(null)}
+        onRestore={() => {
+          if (!restoreStageSelection.pendingIds.every((id) => restoreStageSelection.selected[id])) return
+          const current = restoreStageSelection
+          setRestoreStageSelection(null)
+          void performRestoreBatch(current.applications, current.selected, current.restoreAll)
+        }}
+      />}
       {toast && <div className={toastIsError ? 'toast toast-error' : 'toast'}><span className="toast-check"><Icon name={toastIsError ? 'close' : 'check'} size={14} /></span><span className="toast-message">{toast}</span>{(undoApplication || undoAction) && <button className="toast-undo" disabled={isUndoing} onClick={() => void handleUndo()}>{isUndoing ? 'Undoing…' : 'Undo'}</button>}<button className="toast-dismiss" type="button" aria-label="Dismiss notification" title="Dismiss" onClick={dismissToast}><Icon name="close" size={17} /></button></div>}
     </div>
   )
@@ -937,20 +1047,30 @@ function LogoutConfirmationDialog({ pending, error, onClose, onConfirm }: {
 }
 
 type DashboardProps = {
-  applications: Application[]; stageOptions: string[]; timeZone: string; query: string; setQuery: (v: string) => void
+  applications: Application[]; stageOptions: HiringStage[]; configuration: BoardConfiguration
+  hiddenStageIds: Set<string>; setHiddenStageIds: Dispatch<SetStateAction<Set<string>>>
+  timeZone: string; query: string; setQuery: (v: string) => void
   filterOpen: boolean; setFilterOpen: (v: boolean) => void; filterStage: string; setFilterStage: (v: string) => void
-  onAdd: () => void; onAddToStage: (stage: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: string, stage: string) => void
+  onAdd: () => void; onAddToStage: (stageId: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: string, stageId: string) => void
   onArchive: (id: string) => Promise<void>; dragged: string | null; setDragged: (id: string | null) => void
   goalsEnabled: boolean; goalProgress: ReturnType<typeof calculateDailyApplicationProgress>
   goalStatus: 'loading' | 'unavailable' | 'ready'; onConfigureGoals: () => void
+  onBoardManagement: (request: BoardManagementRequest) => void
 }
 
 function Dashboard(props: DashboardProps) {
   const singleColumn = useSingleColumnBoard()
+  const columns = [...props.configuration.columns].sort((left, right) => left.order - right.order)
   const boardScrollRef = useRef<HTMLDivElement>(null)
   const { menuRef: filterMenuRef, triggerRef: filterTriggerRef } = useDismissibleMenu(props.filterOpen, () => props.setFilterOpen(false))
-  const [selectedStage, setSelectedStage] = useState(props.stageOptions[0])
+  const [selectedColumnIdState, setSelectedColumnId] = useState(columns[0]?.id || '')
+  const selectedColumnId = columns.some((column) => column.id === selectedColumnIdState)
+    ? selectedColumnIdState
+    : columns[0]?.id || ''
   const [moveApplication, setMoveApplication] = useState<Application | null>(null)
+  const [moveColumnId, setMoveColumnId] = useState<string | null>(null)
+  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  const { menuRef: boardMenuRef, triggerRef: boardMenuTriggerRef } = useDismissibleMenu(boardMenuOpen, () => setBoardMenuOpen(false))
   const [boardRange, setBoardRange] = useState({ start: 1, end: 1, overflow: false, atStart: true, atEnd: false })
 
   const updateBoardRange = useCallback(() => {
@@ -967,12 +1087,12 @@ function Dashboard(props: DashboardProps) {
       .filter((column) => column.center >= viewLeft && column.center <= viewRight)
     const first = visible[0]?.index ?? 0
     const last = visible.at(-1)?.index ?? first
-    const stageWidth = columns.at(-1)!.offsetLeft + columns.at(-1)!.offsetWidth - columns[0].offsetLeft
+    const columnWidth = columns.at(-1)!.offsetLeft + columns.at(-1)!.offsetWidth - columns[0].offsetLeft
 
     setBoardRange({
       start: first + 1,
       end: last + 1,
-      overflow: stageWidth + inset * 2 > board.clientWidth + 1,
+      overflow: columnWidth + inset * 2 > board.clientWidth + 1,
       atStart: viewLeft <= 2,
       atEnd: columns.at(-1)!.offsetLeft + columns.at(-1)!.offsetWidth <= viewRight - inset + 2,
     })
@@ -990,11 +1110,7 @@ function Dashboard(props: DashboardProps) {
       resizeObserver.disconnect()
       board.removeEventListener('scroll', updateBoardRange)
     }
-  }, [singleColumn, updateBoardRange, props.stageOptions])
-
-  useEffect(() => {
-    if (!props.stageOptions.includes(selectedStage)) setSelectedStage(props.stageOptions[0])
-  }, [props.stageOptions, selectedStage])
+  }, [singleColumn, updateBoardRange, props.configuration.columns])
 
   const scrollBoard = (direction: -1 | 1) => {
     const board = boardScrollRef.current
@@ -1011,8 +1127,25 @@ function Dashboard(props: DashboardProps) {
     board.scrollTo({ left: columns[targetIndex].offsetLeft - inset, behavior: 'smooth' })
   }
 
-  const selectedStageIndex = props.stageOptions.indexOf(selectedStage)
-  const selectedStageItems = props.applications.filter((app) => app.stage === selectedStage)
+  const selectedColumn = columns.find((column) => column.id === selectedColumnId) || columns[0]
+  const selectedColumnStages = selectedColumn ? getStagesForColumn(props.configuration, selectedColumn.id) : []
+  const selectedVisibleStages = selectedColumnStages.filter((stage) => !props.hiddenStageIds.has(stage.id))
+  const selectedColumnItems = props.applications.filter((app) =>
+    selectedVisibleStages.some((stage) => stage.id === app.stageId))
+  const chooseMoveColumn = (app: Application, columnId: string) => {
+    const destinationStages = getStagesForColumn(props.configuration, columnId)
+    if (destinationStages.length === 1) {
+      if (destinationStages[0].id !== app.stageId) props.onMove(app.id, destinationStages[0].id)
+      setMoveApplication(null)
+      return
+    }
+    setMoveApplication(app)
+    setMoveColumnId(columnId)
+  }
+  const chooseMoveColumnById = (applicationId: string, columnId: string) => {
+    const app = props.applications.find((application) => application.id === applicationId)
+    if (app) chooseMoveColumn(app, columnId)
+  }
 
   return (
     <div className="dashboard">
@@ -1026,28 +1159,38 @@ function Dashboard(props: DashboardProps) {
             <div className="search-field"><Icon name="search" /><input aria-label="Search applications" value={props.query} onChange={(e) => props.setQuery(e.target.value)} placeholder="Search applications..." />{props.query && <button onClick={() => props.setQuery('')}><Icon name="close" size={15} /></button>}</div>
             <div className="filter-wrap">
               <button ref={filterTriggerRef} className={props.filterStage !== 'All stages' ? 'secondary-button compact selected' : 'secondary-button compact'} onClick={() => props.setFilterOpen(!props.filterOpen)}><Icon name="filter" />Filter{props.filterStage !== 'All stages' && <span className="filter-count">1</span>}</button>
-              {props.filterOpen && <div className="filter-menu" ref={filterMenuRef}><span>Hiring stage</span>{['All stages', ...props.stageOptions].map((stage) => <button key={stage} onClick={() => { props.setFilterStage(stage); props.setFilterOpen(false) }}><span className={props.filterStage === stage ? 'radio active' : 'radio'} />{stage}</button>)}</div>}
+              {props.filterOpen && <div className="filter-menu" ref={filterMenuRef}><span>Hiring stage</span><button onClick={() => { props.setFilterStage('All stages'); props.setFilterOpen(false) }}><span className={props.filterStage === 'All stages' ? 'radio active' : 'radio'} />All stages</button>{props.stageOptions.map((stage) => <button key={stage.id} onClick={() => { props.setFilterStage(stage.id); props.setFilterOpen(false) }}><span className={props.filterStage === stage.id ? 'radio active' : 'radio'} />{stage.name}</button>)}</div>}
             </div>
-            <button className="icon-button toolbar-more context-menu-trigger" aria-label="Board options"><Icon name="dots" /></button>
+            <button ref={boardMenuTriggerRef} className="icon-button toolbar-more context-menu-trigger" aria-label="Board options" aria-expanded={boardMenuOpen} onClick={() => setBoardMenuOpen(!boardMenuOpen)}><Icon name="dots" /></button>
+            {boardMenuOpen && <div className="card-menu board-options-menu" role="menu" ref={boardMenuRef}>
+              <button role="menuitem" onClick={() => { setBoardMenuOpen(false); props.onBoardManagement({ type: 'add-column' }) }}><Icon name="plus" />Add column</button>
+              <button role="menuitem" onClick={() => { setBoardMenuOpen(false); props.onBoardManagement({ type: 'manage-columns' }) }}><Icon name="board" />Manage columns</button>
+            </div>}
           </div>
           {singleColumn ? (
             <div className="board-navigation mobile-board-navigation">
-              <button className="board-nav-arrow previous" disabled={selectedStageIndex === 0} onClick={() => setSelectedStage(props.stageOptions[selectedStageIndex - 1])} aria-label="Previous hiring stage"><Icon name="chevron" /></button>
+              <button className="board-nav-arrow previous" disabled={columns.findIndex((column) => column.id === selectedColumnId) === 0} onClick={() => {
+                const index = columns.findIndex((column) => column.id === selectedColumnId)
+                setSelectedColumnId(columns[Math.max(0, index - 1)]?.id || '')
+              }} aria-label="Previous hiring column"><Icon name="chevron" /></button>
               <label className="mobile-stage-selector">
-                <span className={`stage-dot ${selectedStage.toLowerCase().replace(' ', '-')}`} />
+                <span className="stage-dot" style={{ backgroundColor: selectedVisibleStages.length === 1 ? getStageColorStyle(selectedVisibleStages[0].color).color : '#64748b' }} />
                 <span className="stage-select-copy">
-                  <select aria-label="Select hiring stage" value={selectedStage} onChange={(event) => setSelectedStage(event.target.value)}>
-                    {props.stageOptions.map((stage) => <option key={stage}>{stage}</option>)}
+                  <select aria-label="Select hiring column" value={selectedColumnId} onChange={(event) => setSelectedColumnId(event.target.value)}>
+                    {columns.map((column) => <option key={column.id} value={column.id}>{getColumnHeadingForBoard(props.configuration, column, props.hiddenStageIds)}</option>)}
                   </select>
-                  <small>{selectedStageItems.length} {selectedStageItems.length === 1 ? 'application' : 'applications'}</small>
+                  <small>{selectedColumnItems.length} {selectedColumnItems.length === 1 ? 'application' : 'applications'}</small>
                 </span>
                 <Icon name="chevron" size={15} />
               </label>
-              <button className="board-nav-arrow" disabled={selectedStageIndex === props.stageOptions.length - 1} onClick={() => setSelectedStage(props.stageOptions[selectedStageIndex + 1])} aria-label="Next hiring stage"><Icon name="chevron" /></button>
+              <button className="board-nav-arrow" disabled={columns.findIndex((column) => column.id === selectedColumnId) >= columns.length - 1} onClick={() => {
+                const index = columns.findIndex((column) => column.id === selectedColumnId)
+                setSelectedColumnId(columns[Math.min(columns.length - 1, index + 1)]?.id || '')
+              }} aria-label="Next hiring column"><Icon name="chevron" /></button>
             </div>
           ) : boardRange.overflow && (
             <div className="board-navigation desktop-board-navigation">
-              <span>Showing {boardRange.start}–{boardRange.end} of {props.stageOptions.length} stages</span>
+              <span>Showing {boardRange.start}–{boardRange.end} of {columns.length} columns</span>
               <div>
                 <button className="board-nav-arrow previous" disabled={boardRange.atStart} onClick={() => scrollBoard(-1)} aria-label="Show previous Kanban column"><Icon name="chevron" /></button>
                 <button className="board-nav-arrow" disabled={boardRange.atEnd} onClick={() => scrollBoard(1)} aria-label="Show next Kanban column"><Icon name="chevron" /></button>
@@ -1056,11 +1199,44 @@ function Dashboard(props: DashboardProps) {
           )}
           <div className={singleColumn ? 'board-scroll single-stage-board' : 'board-scroll'} ref={boardScrollRef}>
             <div className={singleColumn ? 'kanban mobile-kanban' : 'kanban'}>
-              {(singleColumn ? [selectedStage] : props.stageOptions).map((stage) => {
-                const items = props.applications.filter((app) => app.stage === stage)
-                return <KanbanColumn key={stage} stage={stage} items={items} mobile={singleColumn} timeZone={props.timeZone} onAdd={props.onAddToStage} onDetails={props.onDetails} onRequestMove={setMoveApplication} onMove={props.onMove} onArchive={props.onArchive} setDragged={props.setDragged} />
+              {(singleColumn && selectedColumn ? [selectedColumn] : columns).map((column) => {
+                const stages = getStagesForColumn(props.configuration, column.id)
+                const visibleStages = stages.filter((stage) => !props.hiddenStageIds.has(stage.id))
+                const visibleIds = new Set(visibleStages.map((stage) => stage.id))
+                const columnItems = props.applications.filter((app) => visibleIds.has(app.stageId))
+                const allStageIds = new Set(stages.map((stage) => stage.id))
+                const allColumnItems = props.applications.filter((app) => allStageIds.has(app.stageId))
+                const hiddenCount = allColumnItems.length - columnItems.length
+                const stageCounts = Object.fromEntries(stages.map((stage) => [
+                  stage.id,
+                  allColumnItems.filter((application) => application.stageId === stage.id).length,
+                ]))
+                return <KanbanColumn
+                  key={column.id}
+                  column={column}
+                  configuration={props.configuration}
+                  stages={stages}
+                  visibleStageIds={visibleIds}
+                  items={columnItems}
+                  stageCounts={stageCounts}
+                  hiddenCount={hiddenCount}
+                  mobile={singleColumn}
+                  timeZone={props.timeZone}
+                  onAdd={props.onAddToStage}
+                  onDetails={props.onDetails}
+                  onRequestMove={setMoveApplication}
+                  onChooseMoveColumn={chooseMoveColumnById}
+                  onArchive={props.onArchive}
+                  setDragged={props.setDragged}
+                  onVisibilityChange={(stageId, visible) => props.setHiddenStageIds((current) => {
+                    const next = new Set(current)
+                    if (visible) next.delete(stageId)
+                    else next.add(stageId)
+                    return next
+                  })}
+                  onBoardManagement={props.onBoardManagement}
+                />
               })}
-              {!singleColumn && <button className="add-stage"><Icon name="plus" />Add stage</button>}
             </div>
           </div>
           {props.dragged !== null && <div className="archive-drop" onDragOver={(event) => event.preventDefault()} onDrop={async (event) => {
@@ -1078,22 +1254,90 @@ function Dashboard(props: DashboardProps) {
               : <EnableGoals onConfigure={props.onConfigureGoals} />}
         </aside>
       </div>
-      {moveApplication && <MoveStageDialog app={moveApplication} stageOptions={props.stageOptions} onClose={() => setMoveApplication(null)} onMove={(stage) => {
-        props.onMove(moveApplication.id, stage)
-        setMoveApplication(null)
-      }} />}
+      {moveApplication && <MoveStageDialog
+        app={moveApplication}
+        configuration={props.configuration}
+        initialColumnId={moveColumnId}
+        onClose={() => { setMoveApplication(null); setMoveColumnId(null) }}
+        onSelectColumn={(columnId) => chooseMoveColumn(moveApplication, columnId)}
+        onMove={(stageId) => {
+          props.onMove(moveApplication.id, stageId)
+          setMoveApplication(null)
+          setMoveColumnId(null)
+        }}
+      />}
     </div>
   )
 }
 
-function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequestMove, onMove, onArchive, setDragged }: { stage: string; items: Application[]; mobile: boolean; timeZone: string; onAdd: (stage: string) => void; onDetails: (app: Application) => void; onRequestMove: (app: Application) => void; onMove: (id: string, stage: string) => void; onArchive: (id: string) => Promise<void>; setDragged: (id: string | null) => void }) {
+function getColumnHeadingForBoard(configuration: BoardConfiguration, column: BoardColumn, hiddenStageIds: Set<string>) {
+  const visible = getStagesForColumn(configuration, column.id).filter((stage) => !hiddenStageIds.has(stage.id))
+  return visible.length === 1 ? visible[0].name : `Stage ${column.order + 1}`
+}
+
+function KanbanColumn({ column, configuration, stages, visibleStageIds, items, stageCounts, hiddenCount, mobile, timeZone, onAdd, onDetails, onRequestMove, onChooseMoveColumn, onArchive, setDragged, onVisibilityChange, onBoardManagement }: {
+  column: BoardColumn
+  configuration: BoardConfiguration
+  stages: HiringStage[]
+  visibleStageIds: Set<string>
+  items: Application[]
+  stageCounts: Record<string, number>
+  hiddenCount: number
+  mobile: boolean
+  timeZone: string
+  onAdd: (stageId: string) => void
+  onDetails: (app: Application) => void
+  onRequestMove: (app: Application) => void
+  onChooseMoveColumn: (applicationId: string, columnId: string) => void
+  onArchive: (id: string) => Promise<void>
+  setDragged: (id: string | null) => void
+  onVisibilityChange: (stageId: string, visible: boolean) => void
+  onBoardManagement: (request: BoardManagementRequest) => void
+}) {
   const [menu, setMenu] = useState<string | null>(null)
   const [columnMenu, setColumnMenu] = useState(false)
+  const [visibilityOpen, setVisibilityOpen] = useState(false)
   const { menuRef: cardMenuRef, triggerRef: cardMenuTriggerRef } = useDismissibleMenu(menu !== null, () => setMenu(null))
   const { menuRef: columnMenuRef, triggerRef: columnMenuTriggerRef } = useDismissibleMenu(columnMenu, () => setColumnMenu(false))
+  const { menuRef: visibilityMenuRef, triggerRef: visibilityTriggerRef } = useDismissibleMenu(visibilityOpen, () => setVisibilityOpen(false))
+  const visibleStages = stages.filter((stage) => visibleStageIds.has(stage.id))
+  const heading = visibleStages.length === 1 ? visibleStages[0].name : `Stage ${column.order + 1}`
+  const headingColor = visibleStages.length === 1 ? getStageColorStyle(visibleStages[0].color).color : '#64748b'
+  const canFilterStages = stages.length > 1
+  const visibleCount = visibleStages.length
+
   return (
-    <div className="kanban-column" data-kanban-column onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData('appId'); if (id) onMove(id, stage) }}>
-      {!mobile && <div className="column-header"><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><h3>{stage}</h3><span className="count">{items.length}</span><button ref={columnMenuTriggerRef} className="context-menu-trigger" onClick={() => setColumnMenu(!columnMenu)} aria-label={`${stage} options`} aria-expanded={columnMenu}><Icon name="dots" size={17} /></button>{columnMenu && <div className="card-menu column-menu" ref={columnMenuRef}><button onClick={() => { onAdd(stage); setColumnMenu(false) }}><Icon name="plus" />Add application</button></div>}</div>}
+    <div className="kanban-column" data-kanban-column onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData('appId'); if (id) onChooseMoveColumn(id, column.id) }}>
+      <div className={mobile ? 'column-header mobile-column-header' : 'column-header'}>
+        {canFilterStages
+          ? <div className="column-stage-filter-wrap">
+            <button ref={visibilityTriggerRef} className="column-stage-filter" aria-label={`Filter stages in ${heading}`} aria-expanded={visibilityOpen} onClick={() => setVisibilityOpen(!visibilityOpen)}>
+              <span className="stage-dot" style={{ backgroundColor: headingColor }} /><h3>{heading}</h3>{hiddenCount > 0 && <span className="hidden-stage-indicator" title={`${hiddenCount} applications hidden`}>{hiddenCount}</span>}<Icon name="chevron" size={13} />
+            </button>
+            {visibilityOpen && <div className="card-menu stage-visibility-menu" role="group" aria-label={`Visible stages in ${heading}`} ref={visibilityMenuRef}>
+              {stages.map((stage) => {
+                const checked = visibleStageIds.has(stage.id)
+                const lastVisible = checked && visibleCount <= 1
+                return <label className="stage-visibility-option" key={stage.id}>
+                  <input type="checkbox" checked={checked} disabled={lastVisible} onChange={(event) => onVisibilityChange(stage.id, event.target.checked)} />
+                  <span className="stage-dot" style={{ backgroundColor: getStageColorStyle(stage.color).color }} />
+                  <span>{stage.name}</span>
+                  <small>{stageCounts[stage.id] || 0}</small>
+                </label>
+              })}
+              <button className="stage-visibility-show-all" disabled={visibleCount === stages.length} onClick={() => stages.forEach((stage) => onVisibilityChange(stage.id, true))}>Show all</button>
+            </div>}
+          </div>
+          : <><span className="stage-dot" style={{ backgroundColor: headingColor }} /><h3>{heading}</h3></>}
+        <span className="count">{items.length}</span>
+        <button ref={columnMenuTriggerRef} className="context-menu-trigger" onClick={() => setColumnMenu(!columnMenu)} aria-label={`${heading} options`} aria-expanded={columnMenu}><Icon name="dots" size={17} /></button>
+        {columnMenu && <div className="card-menu column-menu" role="menu" ref={columnMenuRef}>
+          <button role="menuitem" onClick={() => { onAdd(visibleStages[0]?.id || stages[0].id); setColumnMenu(false) }}><Icon name="plus" />Add application</button>
+          <button role="menuitem" disabled={Boolean(column.foundationalStageId)} title={column.foundationalStageId ? 'Foundational columns are dedicated to their original stage.' : undefined} onClick={() => { setColumnMenu(false); onBoardManagement({ type: 'add-stage', columnId: column.id }) }}><Icon name="plus" />Add stage</button>
+          <button role="menuitem" onClick={() => { setColumnMenu(false); onBoardManagement({ type: 'manage-stages', columnId: column.id }) }}><Icon name="board" />Manage stages</button>
+        </div>}
+      </div>
+      {hiddenCount > 0 && <div className="hidden-applications-note">{hiddenCount} {hiddenCount === 1 ? 'application' : 'applications'} hidden by stage filters</div>}
       <div className="column-body">
         {items.map((app) => <article className="application-card" key={app.id} draggable={!mobile} onDragStart={(e) => { e.dataTransfer.setData('appId', String(app.id)); setDragged(app.id) }} onDragEnd={() => setDragged(null)} onClick={() => onDetails(app)}>
           <div className="card-top"><span className={`company-logo ${app.tone}`}>{app.logo}</span><button ref={menu === app.id ? cardMenuTriggerRef : null} className="context-menu-trigger" onClick={(e) => { e.stopPropagation(); setMenu(menu === app.id ? null : app.id) }} aria-label="Application menu" aria-expanded={menu === app.id}><Icon name="dots" size={17} /></button>
@@ -1103,18 +1347,30 @@ function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequ
               <button className="danger-text" onClick={(e) => { e.stopPropagation(); void onArchive(app.id); setMenu(null) }}><Icon name="archive" />Archive</button>
             </div>}
           </div>
-          <h4>{app.company}</h4><p>{app.role}</p><div className="location">{app.location}</div>
+          <h4>{app.company}</h4><p>{app.role}</p><span className="stage-tag" style={{ color: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').color, backgroundColor: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').background }}>{configuration.stagesById[app.stageId]?.name || app.stage}</span><div className="location">{app.location}</div>
           <div className={app.deadlineAt ? 'deadline' : 'deadline deadline-empty'}>{app.deadlineAt && <><Icon name="clock" size={13} />{formatTimestamp(app.deadlineAt, timeZone)}</>}</div>
           <div className="card-footer">{app.date ? <span>Applied {app.date}</span> : <span className="muted">Not applied</span>} {app.notes > 0 && <span><Icon name="note" size={13} />{app.notes}</span>}</div>
         </article>)}
-        {mobile && items.length === 0 && <div className="empty-column"><span><Icon name="inbox" /></span><b>No applications in this stage yet.</b><p>Add an opportunity when you're ready.</p></div>}
-        <button className="column-add" onClick={() => onAdd(stage)}><Icon name="plus" size={16} />Add application</button>
+        {mobile && items.length === 0 && <div className="empty-column"><span><Icon name="inbox" /></span><b>No applications in this column yet.</b><p>Add an opportunity when you're ready.</p></div>}
+        <button className="column-add" onClick={() => onAdd(visibleStages[0]?.id || stages[0].id)}><Icon name="plus" size={16} />Add application</button>
       </div>
     </div>
   )
 }
 
-function MoveStageDialog({ app, stageOptions, onClose, onMove }: { app: Application; stageOptions: string[]; onClose: () => void; onMove: (stage: string) => void }) {
+function MoveStageDialog({ app, configuration, initialColumnId, onClose, onSelectColumn, onMove }: {
+  app: Application
+  configuration: BoardConfiguration
+  initialColumnId: string | null
+  onClose: () => void
+  onSelectColumn: (columnId: string) => void
+  onMove: (stageId: string) => void
+}) {
+  const [selectedColumnId, setSelectedColumnId] = useState(initialColumnId || '')
+  const columns = [...configuration.columns].sort((left, right) => left.order - right.order)
+  const selectedColumn = columns.find((column) => column.id === selectedColumnId)
+  const selectedStages = selectedColumn ? getStagesForColumn(configuration, selectedColumn.id) : []
+
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
@@ -1123,36 +1379,67 @@ function MoveStageDialog({ app, stageOptions, onClose, onMove }: { app: Applicat
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [onClose])
 
-  const firstDestination = stageOptions.find((stage) => stage !== app.stage)
   return <div className="modal-backdrop center" onMouseDown={onClose}><section className="dialog move-stage-dialog" role="dialog" aria-modal="true" aria-labelledby="move-stage-title" onMouseDown={(event) => event.stopPropagation()}>
     <div className="dialog-header"><div><h2 id="move-stage-title">Move application</h2><p>{app.company} · {app.role}</p></div><button className="icon-button" onClick={onClose} aria-label="Close move application dialog"><Icon name="close" /></button></div>
-    <div className="move-stage-list" role="list">
-      {stageOptions.map((stage) => {
-        const current = stage === app.stage
-        return <button key={stage} autoFocus={stage === firstDestination} disabled={current} onClick={() => onMove(stage)}>
-          <span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} />
-          <span><b>{stage}</b>{current && <small>Current stage</small>}</span>
+    {!selectedColumn ? <div className="move-stage-list" role="list">
+      {columns.map((column) => {
+        const stages = getStagesForColumn(configuration, column.id)
+        return <button key={column.id} autoFocus={column.id !== app.stageId} onClick={() => {
+          setSelectedColumnId(column.id)
+          onSelectColumn(column.id)
+        }}>
+          <span className="stage-dot" style={{ backgroundColor: stages.length === 1 ? getStageColorStyle(stages[0].color).color : '#64748b' }} />
+          <span><b>{getColumnHeadingForBoard(configuration, column, new Set())}</b><small>{stages.length} {stages.length === 1 ? 'stage' : 'stages'}</small></span>
+          <Icon name="chevron" />
+        </button>
+      })}
+    </div> : <div className="move-stage-list" role="list">
+      {selectedStages.map((stage) => {
+        const current = stage.id === app.stageId
+        return <button key={stage.id} autoFocus={!current} disabled={current} onClick={() => onMove(stage.id)}>
+          <span className="stage-dot" style={{ backgroundColor: getStageColorStyle(stage.color).color }} />
+          <span><b>{stage.name}</b>{current && <small>Current stage</small>}</span>
           {current ? <Icon name="check" /> : <Icon name="chevron" />}
         </button>
       })}
-    </div>
+    </div>}
   </section></div>
 }
 
-function BackwardMoveDialog({ correction, onClose, onConfirm }: { correction: { app: Application; destination: string; removed: StageHistoryEntry[] }; onClose: () => void; onConfirm: () => void }) {
+function RestoreDestinationDialog({ flow, stages, applications, onSelect, onNext, onCancel, onRestore }: {
+  flow: { applications: Application[]; selected: Record<string, string>; pendingIds: string[]; index: number; restoreAll: boolean }
+  stages: HiringStage[]
+  applications: Application[]
+  onSelect: (applicationId: string, stageId: string) => void
+  onNext: () => void
+  onCancel: () => void
+  onRestore: () => void
+}) {
+  const applicationId = flow.pendingIds[flow.index]
+  const application = applications.find((item) => item.id === applicationId)
+  const isLast = flow.index === flow.pendingIds.length - 1
+  const selectedStageId = flow.selected[applicationId]
+
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key === 'Escape') onCancel()
     }
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [onClose])
+  }, [onCancel])
 
-  return <div className="modal-backdrop center" onMouseDown={onClose}><section className="dialog confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="backward-move-title" onMouseDown={(event) => event.stopPropagation()}>
-    <div className="dialog-header"><div><h2 id="backward-move-title">Move application back to {correction.destination}?</h2><p>This application is currently in {correction.app.stage}. Moving it backward will remove the later hiring stages from its timeline.</p></div><button className="icon-button" onClick={onClose} aria-label="Cancel backward move"><Icon name="close" /></button></div>
-    <div className="confirmation-content"><span>Stages that will be removed</span><ul>{correction.removed.map((entry) => <li key={entry.id}><span className={`stage-dot ${entry.stage.toLowerCase().replace(' ', '-')}`} />{entry.stage}</li>)}</ul></div>
-    <div className="dialog-footer"><button className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" onClick={onConfirm}>Move back & remove stages</button></div>
-  </section></div>
+  if (!application) return null
+  return <div className="modal-backdrop center" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel() }}>
+    <section className="dialog board-dialog restore-destination-dialog" role="dialog" aria-modal="true" aria-labelledby="restore-destination-title" onMouseDown={(event) => event.stopPropagation()}>
+      <div className="dialog-header"><div><h2 id="restore-destination-title">Choose a replacement stage</h2><p>{application.company} · {application.role} was in “{application.stage}”, which is no longer available.</p></div><button className="icon-button" onClick={onCancel} aria-label="Cancel restoration"><Icon name="close" /></button></div>
+      <div className="restore-stage-list" role="radiogroup" aria-label="Available hiring stages">
+        {stages.map((stage) => <button key={stage.id} type="button" role="radio" aria-checked={selectedStageId === stage.id} className={selectedStageId === stage.id ? 'restore-stage-option selected' : 'restore-stage-option'} onClick={() => onSelect(application.id, stage.id)}>
+          <span className="stage-dot" style={{ backgroundColor: getStageColorStyle(stage.color).color }} /><span>{stage.name}</span>{selectedStageId === stage.id && <Icon name="check" />}
+        </button>)}
+      </div>
+      <div className="dialog-footer"><button className="secondary-button" onClick={onCancel}>Cancel</button><button className="primary-button" disabled={!selectedStageId} onClick={isLast ? onRestore : onNext}>{isLast ? (flow.restoreAll ? 'Restore all' : 'Restore application') : 'Continue'}</button></div>
+    </section>
+  </div>
 }
 
 function RemoveStageDialog({ stage, onClose, onConfirm }: { stage: string; onClose: () => void; onConfirm: () => void }) {
@@ -1194,7 +1481,7 @@ function GoalsWidget({ progress, status, onConfigure }: {
   return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{count}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${status === 'ready' ? progress.progressPercentage : 0}%` }} /></div><p aria-live="polite">{message}</p></section>
 }
 
-function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: string[]; timeZone: string; onMove: (stage: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {
+function DetailsModal({ app, configuration, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {
   const [noteEditor, setNoteEditor] = useState<{ id?: string; title: string; body: string } | null>(null)
   const [noteMenu, setNoteMenu] = useState<string | null>(null)
   const [timelineMenu, setTimelineMenu] = useState<string | null>(null)
@@ -1222,10 +1509,10 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
 
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="detail-drawer" onMouseDown={(e) => e.stopPropagation()}>
     <div className="drawer-header"><div className="detail-company"><span className={`company-logo large ${app.tone}`}>{app.logo}</span><div><span>{app.company}</span><h2>{app.role}</h2><small>{app.location}</small></div></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
-    <div className="detail-actions"><button className="primary-button" onClick={onEvent}><Icon name="calendar" />Add event</button><select value={app.stage} onChange={(e) => onMove(e.target.value)}>{stageOptions.map((stage) => <option key={stage}>{stage}</option>)}</select><button className="icon-button" onClick={onArchive} aria-label="Archive"><Icon name="archive" /></button></div>
+    <div className="detail-actions"><button className="primary-button" onClick={onEvent}><Icon name="calendar" />Add event</button><select value={app.stageId} onChange={(e) => onMove(e.target.value)}>{stageOptions.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</select><button className="icon-button" onClick={onArchive} aria-label="Archive"><Icon name="archive" /></button></div>
     <div className="tabs">{['Overview', 'Notes', 'Timeline', 'Events'].map((item) => <button className={tab === item ? 'active' : ''} onClick={() => setTab(item)} key={item}>{item}{item === 'Notes' && <span>{app.notes}</span>}</button>)}</div>
     <div className="detail-content">
-      {tab === 'Overview' && <><div className="detail-section"><div className="section-heading"><h3>Application details</h3><button onClick={onEdit}><Icon name="edit" size={15} />Edit</button></div><dl className="detail-grid"><div><dt>Company</dt><dd>{app.company}</dd></div><div><dt>Employment type</dt><dd>{app.type || 'Not specified'}</dd></div><div><dt>Location</dt><dd>{app.location}</dd></div><div><dt>Compensation</dt><dd>{app.salary || 'Not specified'}</dd></div><div><dt>Application date</dt><dd>{app.date || 'Not yet applied'}</dd></div><div><dt>Current stage</dt><dd><span className="stage-pill">{app.stage}</span></dd></div></dl></div>
+      {tab === 'Overview' && <><div className="detail-section"><div className="section-heading"><h3>Application details</h3><button onClick={onEdit}><Icon name="edit" size={15} />Edit</button></div><dl className="detail-grid"><div><dt>Company</dt><dd>{app.company}</dd></div><div><dt>Employment type</dt><dd>{app.type || 'Not specified'}</dd></div><div><dt>Location</dt><dd>{app.location}</dd></div><div><dt>Compensation</dt><dd>{app.salary || 'Not specified'}</dd></div><div><dt>Application date</dt><dd>{app.date || 'Not yet applied'}</dd></div><div><dt>Current stage</dt><dd><span className="stage-pill" style={{ color: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').color, backgroundColor: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').background }}>{app.stage}</span></dd></div></dl></div>
         <div className="detail-section"><div className="section-heading"><h3>Job posting</h3>{app.jobPostingUrl && <a className="text-button" href={app.jobPostingUrl} target="_blank" rel="noreferrer"><Icon name="link" size={15} />Open original</a>}</div><p className="description">{app.description || 'No job description added.'}</p></div>
         <div className="detail-section"><div className="section-heading"><h3>Next up</h3></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>{app.stage === 'Assessment' ? 'Assessment deadline' : 'Interview'}</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div><button onClick={onEvent}>Edit</button></div> : <div className="empty-inline">No upcoming events. <button onClick={onEvent}>Add one</button></div>}</div></>}
       {tab === 'Notes' && <div className="detail-section notes-section"><div className="section-heading"><h3>Notes</h3>{!noteEditor && <button onClick={() => setNoteEditor({ title: '', body: '' })}><Icon name="plus" size={15} />Add note</button>}</div>
@@ -1240,7 +1527,8 @@ function DetailsModal({ app, tab, setTab, onClose, onEvent, onEdit, onArchive, s
       {tab === 'Timeline' && <div className="detail-section timeline-section"><div className="section-heading"><h3>Application history</h3><span className="timeline-help">Stages determine Kanban placement</span></div><div className="timeline">
         {[...history].reverse().map((entry, reverseIndex) => {
           const current = reverseIndex === 0
-          return <div className="timeline-entry" key={entry.id}><span className={current ? 'current' : ''} /><div><b>{entry.stage}{current && <em>Current</em>}</b><small>Hiring stage · {formatTimestamp(entry.recordedAt, timeZone)}</small></div><button ref={timelineMenu === entry.id ? timelineMenuTriggerRef : null} className="timeline-menu-button context-menu-trigger" onClick={() => setTimelineMenu(timelineMenu === entry.id ? null : entry.id)} aria-label={`${entry.stage} timeline options`} aria-expanded={timelineMenu === entry.id}><Icon name="dots" size={17} /></button>
+          const displayStage = current ? app.stage : entry.stage
+          return <div className={`timeline-entry${entry.kind === 'administrative-reassignment' ? ' administrative-stage-entry' : ''}`} key={entry.id}><span className={current ? 'current' : ''} /><div><b>{displayStage}{entry.kind === 'administrative-reassignment' && <em>Reassigned</em>}{current && <em>Current</em>}</b><small>{entry.kind === 'administrative-reassignment' ? `Administrative reassignment from ${entry.previousStage || 'a deleted stage'}` : 'Hiring stage'} · {formatTimestamp(entry.recordedAt, timeZone)}</small></div><button ref={timelineMenu === entry.id ? timelineMenuTriggerRef : null} className="timeline-menu-button context-menu-trigger" onClick={() => setTimelineMenu(timelineMenu === entry.id ? null : entry.id)} aria-label={`${displayStage} timeline options`} aria-expanded={timelineMenu === entry.id}><Icon name="dots" size={17} /></button>
             {timelineMenu === entry.id && <div className="card-menu timeline-menu" ref={timelineMenuRef}><button className="danger-text" disabled={history.length <= 1} title={history.length <= 1 ? 'An application must retain one stage' : undefined} onClick={() => { setTimelineMenu(null); onDeleteStage(app.id, entry) }}><Icon name="trash" />Remove stage</button></div>}
           </div>
         })}
@@ -1306,10 +1594,10 @@ function NoteEditor({ note, onCancel, onSave }: { note: { id?: string; title: st
   return <div className="note-editor"><label>Title <span>Optional</span><input autoFocus maxLength={120} disabled={isSaving} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Recruiter conversation" /></label><label>Note <span>Required</span><textarea maxLength={5000} disabled={isSaving} value={body} onChange={(event) => setBody(event.target.value)} placeholder="Write your note..." /></label>{error && <p className="form-error" role="alert">{error}</p>}<div><button className="secondary-button" disabled={isSaving} onClick={onCancel}>Cancel</button><button className="primary-button" disabled={isSaving || !body.trim()} onClick={() => void save()}>{isSaving ? 'Saving…' : 'Save note'}</button></div></div>
 }
 
-function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }: { application?: Application; initialStage: string; onClose: () => void; onQuick?: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {
+function ApplicationForm({ application, initialStage, configuration, stageOptions, onClose, onQuick, onSave }: { application?: Application; initialStage: string; configuration: BoardConfiguration; stageOptions: HiringStage[]; onClose: () => void; onQuick?: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {
   const [company, setCompany] = useState(application?.company || '')
   const [role, setRole] = useState(application?.role || '')
-  const [stage, setStage] = useState(application?.stage || initialStage)
+  const [stageId, setStageId] = useState(application?.stageId || initialStage)
   const [location, setLocation] = useState(application?.location || '')
   const [date, setDate] = useState(application?.date || '')
   const [jobPostingUrl, setJobPostingUrl] = useState(application?.jobPostingUrl || '')
@@ -1318,7 +1606,6 @@ function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }
   const [type, setType] = useState(application?.type || 'Full-time')
   const [isSaving, setIsSaving] = useState(false)
   const [error, setError] = useState('')
-  const stageOptions = stages.includes(initialStage) ? stages : [initialStage, ...stages]
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const trimmedCompany = company.trim()
@@ -1327,7 +1614,8 @@ function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }
       setError('Company name and position title are required.')
       return
     }
-    if (!stages.includes(stage)) {
+    const selectedStage = stageOptions.find((stage) => stage.id === stageId)
+    if (!selectedStage && (!application || application.stageId !== stageId)) {
       setError('Select a valid hiring stage.')
       return
     }
@@ -1352,7 +1640,8 @@ function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }
       await onSave({
         company: trimmedCompany,
         role: trimmedRole,
-        stage,
+        stage: selectedStage?.name || application?.stage || '',
+        stageId,
         location: location.trim() || 'Remote',
         date: date || undefined,
         jobPostingUrl: jobPostingUrl.trim() || undefined,
@@ -1371,7 +1660,7 @@ function ApplicationForm({ application, initialStage, onClose, onQuick, onSave }
     <form onSubmit={(event) => void submit(event)}>
       <div className="dialog-header"><div><h2>{application ? 'Edit application' : 'Add application'}</h2><p>{application ? 'Update your opportunity details.' : 'Save the essentials now. You can add details anytime.'}</p></div><button className="icon-button" type="button" onClick={onClose} disabled={isSaving} aria-label="Close application form"><Icon name="close" /></button></div>
       {onQuick && <button className="import-banner" type="button" onClick={onQuick}><span><Icon name="sparkle" /></span><div><b>Save time with Quick Add</b><small>Paste a job posting URL and we'll fill in the details.</small></div><Icon name="chevron" /></button>}
-      <div className="form-grid"><label>Company name <span>*</span><input autoFocus required value={company} onChange={(event) => setCompany(event.target.value)} placeholder="e.g. Acme" /></label><label>Position title <span>*</span><input required value={role} onChange={(event) => setRole(event.target.value)} placeholder="e.g. Product Designer" /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="City, state, or Remote" /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label>{application ? <label>Current stage<input value={stage} readOnly /></label> : <label>Current stage<select value={stage} onChange={(event) => setStage(event.target.value)}>{stageOptions.map((item) => <option key={item}>{item}</option>)}</select></label>}<label>Application date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} placeholder="Optional" /></label><label className="full">Job posting URL<input type="url" value={jobPostingUrl} onChange={(event) => setJobPostingUrl(event.target.value)} placeholder="https://..." /></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Paste the job description or add your own notes..." /></label></div>
+      <div className="form-grid"><label>Company name <span>*</span><input autoFocus required value={company} onChange={(event) => setCompany(event.target.value)} placeholder="e.g. Acme" /></label><label>Position title <span>*</span><input required value={role} onChange={(event) => setRole(event.target.value)} placeholder="e.g. Product Designer" /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="City, state, or Remote" /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label>{application ? <label>Current stage<input value={application.stage} readOnly /></label> : <label>Current stage<select value={stageId} onChange={(event) => setStageId(event.target.value)}>{configuration.columns.map((column) => <optgroup key={column.id} label={getColumnHeadingForBoard(configuration, column, new Set())}>{stageOptions.filter((stage) => stage.columnId === column.id).map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</optgroup>)}</select></label>}<label>Application date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} placeholder="Optional" /></label><label className="full">Job posting URL<input type="url" value={jobPostingUrl} onChange={(event) => setJobPostingUrl(event.target.value)} placeholder="https://..." /></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Paste the job description or add your own notes..." /></label></div>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-footer"><button className="secondary-button" type="button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={isSaving}>{isSaving ? 'Saving…' : application ? 'Save changes' : 'Add application'}</button></div>
     </form>
@@ -1390,14 +1679,14 @@ function EventModal({ app, timeZone, onClose, onSave }: { app: Application; time
   </section></div>
 }
 
-function QuickAdd({ status, setStatus, onClose, onManual, onSave }: { status: 'idle' | 'loading' | 'ready' | 'error'; setStatus: (status: 'idle' | 'loading' | 'ready' | 'error') => void; onClose: () => void; onManual: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {
+function QuickAdd({ status, setStatus, stageOptions, onClose, onManual, onSave }: { status: 'idle' | 'loading' | 'ready' | 'error'; setStatus: (status: 'idle' | 'loading' | 'ready' | 'error') => void; stageOptions: HiringStage[]; onClose: () => void; onManual: () => void; onSave: (input: ApplicationInput) => Promise<void> }) {
   const [url, setUrl] = useState('')
   const [company, setCompany] = useState('Miro')
   const [role, setRole] = useState('Senior Product Designer')
   const [location, setLocation] = useState('Remote · US')
   const [salary, setSalary] = useState('$150k–$190k')
   const [type, setType] = useState('Full-time')
-  const [stage, setStage] = useState('Interested')
+  const [stageId, setStageId] = useState(stageOptions.find((stage) => stage.id === 'interested')?.id || stageOptions[0]?.id || '')
   const [description, setDescription] = useState('Help shape collaborative experiences for distributed product teams. Partner with product and engineering to define and deliver intuitive workflows...')
   const [isSaving, setIsSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
@@ -1413,14 +1702,15 @@ function QuickAdd({ status, setStatus, onClose, onManual, onSave }: { status: 'i
     window.setTimeout(() => setStatus('ready'), 1100)
   }
   const save = async () => {
-    if (!company.trim() || !role.trim() || !stages.includes(stage)) {
+    const selectedStage = stageOptions.find((option) => option.id === stageId)
+    if (!company.trim() || !role.trim() || !selectedStage) {
       setSaveError('Company, position title, and a valid hiring stage are required.')
       return
     }
     setIsSaving(true)
     setSaveError('')
     try {
-      await onSave({ company: company.trim(), role: role.trim(), location: location.trim() || 'Remote', stage, salary: salary.trim() || undefined, type, description: description.trim() || undefined, jobPostingUrl: url })
+      await onSave({ company: company.trim(), role: role.trim(), location: location.trim() || 'Remote', stage: selectedStage.name, stageId, salary: salary.trim() || undefined, type, description: description.trim() || undefined, jobPostingUrl: url })
     } catch (error) {
       setSaveError(getApplicationErrorMessage(error))
     } finally {
@@ -1430,7 +1720,7 @@ function QuickAdd({ status, setStatus, onClose, onManual, onSave }: { status: 'i
   return <div className="modal-backdrop center" onMouseDown={isSaving ? undefined : onClose}><section className="dialog" onMouseDown={(e) => e.stopPropagation()}>
     <div className="dialog-header"><div><h2>Quick add from URL</h2><p>Paste a job posting and review the details before saving.</p></div><button className="icon-button" onClick={onClose} disabled={isSaving}><Icon name="close" /></button></div>
     {status !== 'ready' ? <div className="quick-body"><div className="quick-icon"><Icon name="link" size={24} /></div><label>Job posting URL<div className={status === 'error' ? 'url-input error' : 'url-input'}><Icon name="link" /><input value={url} onChange={(e) => { setUrl(e.target.value); if (status === 'error') setStatus('idle') }} placeholder="https://company.com/jobs/..." /></div>{status === 'error' && <small className="field-error">Enter a valid URL beginning with http.</small>}</label>{status === 'loading' && <div className="extracting"><span className="spinner" /><div><b>Reading job posting…</b><small>Finding company, role, location, and compensation.</small></div></div>}<p className="quick-privacy">This is a simulated import. No information is sent or saved until you review it.</p></div> :
-      <div className="quick-review"><div className="success-banner"><span><Icon name="check" /></span><div><b>Demo details ready</b><small>Quick Add is simulated; review and edit these fields before saving.</small></div></div><div className="form-grid"><label>Company<input value={company} onChange={(event) => setCompany(event.target.value)} /></label><label>Position title<input value={role} onChange={(event) => setRole(event.target.value)} /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label><label>Stage<select value={stage} onChange={(event) => setStage(event.target.value)}>{stages.map((option) => <option key={option}>{option}</option>)}</select></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} /></label></div></div>}
+      <div className="quick-review"><div className="success-banner"><span><Icon name="check" /></span><div><b>Demo details ready</b><small>Quick Add is simulated; review and edit these fields before saving.</small></div></div><div className="form-grid"><label>Company<input value={company} onChange={(event) => setCompany(event.target.value)} /></label><label>Position title<input value={role} onChange={(event) => setRole(event.target.value)} /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label><label>Stage<select value={stageId} onChange={(event) => setStageId(event.target.value)}>{stageOptions.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} /></label></div></div>}
     {saveError && <p className="form-error" role="alert">{saveError}</p>}
     <div className="dialog-footer split"><button className="text-button" disabled={isSaving} onClick={onManual}>Enter manually instead</button><div><button className="secondary-button" disabled={isSaving} onClick={onClose}>Cancel</button>{status === 'ready' ? <button className="primary-button" disabled={isSaving} onClick={() => void save()}>{isSaving ? 'Saving…' : 'Save application'}</button> : <button className="primary-button" disabled={status === 'loading' || isSaving} onClick={extract}>{status === 'loading' ? 'Importing…' : 'Import details'}</button>}</div></div>
   </section></div>
@@ -1529,14 +1819,16 @@ function ArchiveDeleteDialog({ count, isDeleting, error, onClose, onConfirm }: {
   </div>
 }
 
-function Settings({ user, applications, preferences, effectiveTimeZone, saving, onSave, notify }: {
+function Settings({ user, applications, configuration, preferences, effectiveTimeZone, saving, onSave, notify, onOpenBoardManagement }: {
   user: User
   applications: Application[]
+  configuration: BoardConfiguration
   preferences: UserPreferencesSnapshot
   effectiveTimeZone: string
   saving: boolean
   onSave: (update: UserPreferencesUpdate) => Promise<boolean>
   notify: (message: string) => void
+  onOpenBoardManagement: () => void
 }) {
   const [connected, setConnected] = useState(false)
   const [dark, setDark] = useState(false)
@@ -1639,10 +1931,15 @@ function Settings({ user, applications, preferences, effectiveTimeZone, saving, 
           </section>
           <section className="settings-card" id="stages">
             <div className="settings-card-title row">
-              <div><h2>Hiring stages</h2><p>Drag to reorder stages or rename them to match your process.</p></div>
-              <button className="secondary-button"><Icon name="plus" />Add stage</button>
+              <div><h2>Hiring stages &amp; columns</h2><p>Customize your board to match your hiring process.</p></div>
+              <button className="secondary-button" onClick={onOpenBoardManagement}><Icon name="settings" />Manage board</button>
             </div>
-            <div className="stage-settings">{stages.map((stage) => <div key={stage}><span className="drag-handle">⠿</span><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><b>{stage}</b><small>{applications.filter((app) => app.stage === stage).length} applications</small><button className="icon-button context-menu-trigger" aria-label={`More options for ${stage}`}><Icon name="dots" /></button></div>)}</div>
+            <div className="stage-settings">{[...configuration.columns].sort((a, b) => a.order - b.order).map((column) => {
+              const stages = getStagesForColumn(configuration, column.id)
+              const stageIds = new Set(stages.map((stage) => stage.id))
+              const count = applications.filter((app) => stageIds.has(app.stageId)).length
+              return <div key={column.id}><span className="column-order-number">{column.order + 1}</span><b>{getColumnHeadingForBoard(configuration, column, new Set())}</b><small>{stages.map((stage) => stage.name).join(', ')} · {count} {count === 1 ? 'application' : 'applications'}</small></div>
+            })}</div>
           </section>
           <section className="settings-card" id="appearance">
             <div className="setting-toggle-row"><div><h2>Dark mode</h2><p>Use a darker interface in low-light environments.</p></div><Toggle checked={dark} onChange={setDark} /></div>

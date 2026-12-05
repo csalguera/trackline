@@ -49,8 +49,8 @@ export function useApplications(uid: string) {
   const create = useCallback((input: ApplicationInput) => createApplication(uid, input), [uid])
   const update = useCallback((id: string, input: ApplicationUpdate) => updateApplication(uid, id, input), [uid])
   const updateStage = useCallback(
-    (id: string, stage: string, history: StageHistoryEntry[], applicationDate?: string | null) =>
-      updateApplicationStage(uid, id, stage, history, applicationDate),
+    (id: string, stageId: string, history: StageHistoryEntry[], applicationDate?: string | null, expectedCurrentStageId?: string, expectedHistoryEntryId?: string) =>
+      updateApplicationStage(uid, id, stageId, history, applicationDate, expectedCurrentStageId, expectedHistoryEntryId),
     [uid],
   )
   const createNote = useCallback(
@@ -66,7 +66,8 @@ export function useApplications(uid: string) {
     [uid],
   )
   const archive = useCallback((id: string, expectedRestoreToken?: string) => archiveApplication(uid, id, expectedRestoreToken), [uid])
-  const restore = useCallback((id: string, expectedArchiveToken?: string) => restoreApplication(uid, id, expectedArchiveToken), [uid])
+  const restore = useCallback((id: string, expectedArchiveToken?: string, replacementStageId?: string) =>
+    restoreApplication(uid, id, expectedArchiveToken, replacementStageId), [uid])
   const permanentlyDelete = useCallback((id: string) => permanentlyDeleteApplication(uid, id), [uid])
   const permanentlyDeleteMany = useCallback((ids: string[]) => permanentlyDeleteApplications(uid, ids), [uid])
   const retry = useCallback(() => setRetryCount((count) => count + 1), [])

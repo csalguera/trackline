@@ -1,6 +1,14 @@
-import { isSubmittedStage } from '../data/stages.mjs'
+import { isSubmittedStage as isLegacySubmittedStage } from '../data/stages.mjs'
 
-export { isSubmittedStage }
+export function isSubmittedStage(stageId, stageConfiguration) {
+  if (Array.isArray(stageConfiguration)) {
+    return stageConfiguration.find((stage) => stage.id === stageId)?.submitted === true
+  }
+  if (stageConfiguration && typeof stageConfiguration === 'object') {
+    return stageConfiguration[stageId]?.submitted === true
+  }
+  return isLegacySubmittedStage(stageId)
+}
 
 export function isValidApplicationDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -37,25 +45,25 @@ export function getMillisecondsUntilNextCalendarDate(now, timeZone) {
   return Math.max(1000, high - start)
 }
 
-export function getInitialApplicationDate(stageId, applicationDate, today) {
+export function getInitialApplicationDate(stageId, applicationDate, today, stageConfiguration) {
   if (isValidApplicationDate(applicationDate)) return applicationDate
-  return isSubmittedStage(stageId) ? today : undefined
+  return isSubmittedStage(stageId, stageConfiguration) ? today : undefined
 }
 
-export function getApplicationDateForStageChange(currentStageId, nextStageId, applicationDate, today) {
-  if (!isSubmittedStage(currentStageId) && isSubmittedStage(nextStageId)
+export function getApplicationDateForStageChange(currentStageId, nextStageId, applicationDate, today, stageConfiguration) {
+  if (!isSubmittedStage(currentStageId, stageConfiguration) && isSubmittedStage(nextStageId, stageConfiguration)
     && !isValidApplicationDate(applicationDate)) {
     return today
   }
   return undefined
 }
 
-export function calculateDailyApplicationProgress(applications, today, dailyGoal) {
+export function calculateDailyApplicationProgress(applications, today, dailyGoal, stageConfiguration) {
   const target = Number.isInteger(dailyGoal) && dailyGoal > 0 ? dailyGoal : 3
   const countedIds = new Set()
   for (const application of applications) {
     if (countedIds.has(application.id)
-      || !isSubmittedStage(application.stageId)
+      || !isSubmittedStage(application.stageId, stageConfiguration)
       || !isValidApplicationDate(application.date)
       || application.date !== today) continue
     countedIds.add(application.id)

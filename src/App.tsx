@@ -88,6 +88,10 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
 
+  useEffect(() => () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
+  }, [])
+
   const visibleApplications = applications
   const activeApplications = useMemo(
     () => visibleApplications.filter((app) => !app.isArchived),
@@ -121,17 +125,30 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }, [user.uid, timeZone])
 
+  const dismissToast = () => {
+    if (toastTimer.current !== null) {
+      window.clearTimeout(toastTimer.current)
+      toastTimer.current = null
+    }
+    setToast('')
+    setUndoApplication(null)
+    setUndoAction(null)
+  }
+
   const notify = (message: string, undo: Application | null = null, isError = false, onUndo?: () => Promise<string>) => {
-    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
     setToast(message)
     setToastIsError(isError)
     setUndoApplication(undo)
     setUndoAction(onUndo || null)
-    toastTimer.current = window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      if (toastTimer.current !== timer) return
+      toastTimer.current = null
       setToast('')
       setUndoApplication(null)
       setUndoAction(null)
     }, 3500)
+    toastTimer.current = timer
   }
 
   const openDetails = (app: Application) => {
@@ -481,7 +498,7 @@ function AuthenticatedApp({ user }: { user: User }) {
       {modal === 'quick' && <QuickAdd status={importStatus} setStatus={setImportStatus} onClose={() => setModal(null)} onManual={() => setModal('add')} onSave={handleQuickAdd} />}
       {backwardMove && <BackwardMoveDialog correction={backwardMove} onClose={() => setBackwardMove(null)} onConfirm={confirmBackwardMove} />}
       {stageRemoval && <RemoveStageDialog stage={stageRemoval.entry.stage} onClose={() => setStageRemoval(null)} onConfirm={confirmStageRemoval} />}
-      {toast && <div className={toastIsError ? 'toast toast-error' : 'toast'}><span className="toast-check"><Icon name={toastIsError ? 'close' : 'check'} size={14} /></span><span>{toast}</span>{undoApplication || undoAction ? <button disabled={isUndoing} onClick={() => void handleUndo()}>{isUndoing ? 'Undoing…' : 'Undo'}</button> : <button onClick={() => { setToast(''); setUndoApplication(null); setUndoAction(null) }}>Dismiss</button>}</div>}
+      {toast && <div className={toastIsError ? 'toast toast-error' : 'toast'}><span className="toast-check"><Icon name={toastIsError ? 'close' : 'check'} size={14} /></span><span className="toast-message">{toast}</span>{(undoApplication || undoAction) && <button className="toast-undo" disabled={isUndoing} onClick={() => void handleUndo()}>{isUndoing ? 'Undoing…' : 'Undo'}</button>}<button className="toast-dismiss" type="button" aria-label="Dismiss notification" title="Dismiss" onClick={dismissToast}><Icon name="close" size={17} /></button></div>}
     </div>
   )
 }

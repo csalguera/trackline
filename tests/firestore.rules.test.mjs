@@ -87,6 +87,24 @@ function assertArchived(application) {
   }
 }
 
+function timedEventData(overrides = {}) {
+  return {
+    title: 'Product design interview',
+    kind: 'interview',
+    allDay: false,
+    startAt: Timestamp.fromDate(new Date('2026-12-05T15:00:00Z')),
+    endAt: Timestamp.fromDate(new Date('2026-12-05T16:00:00Z')),
+    startDate: null,
+    endDate: null,
+    timeZone: 'America/Indiana/Indianapolis',
+    location: 'Video call',
+    notes: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  }
+}
+
 test('authenticated users can create and read applications in their own collection', async (testEnvironment) => {
   const alice = testEnvironment.authenticatedContext('alice').firestore()
   const application = doc(alice, applicationPath('alice'))
@@ -596,6 +614,69 @@ test('owners can permanently delete archived applications but not active ones', 
     archiveToken: 'deletable-archive',
     updatedAt: serverTimestamp(),
   }))
+  await assertSucceeds(updateDoc(application, {
+    eventsDeletionToken: 'delete-token',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(deleteDoc(application))
+})
+
+test('application events are owner-scoped, validated, and protected during parent deletion', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const application = doc(alice, applicationPath('alice'))
+  const event = doc(alice, `${applicationPath('alice')}/events/event-1`)
+  const allDayEvent = doc(alice, `${applicationPath('alice')}/events/event-all-day`)
+  await assertSucceeds(setDoc(application, applicationData()))
+  await assertSucceeds(setDoc(event, timedEventData()))
+  await assertSucceeds(setDoc(allDayEvent, timedEventData({
+    allDay: true,
+    startAt: null,
+    endAt: null,
+    startDate: '2026-12-05',
+    endDate: '2026-12-06',
+    timeZone: null,
+  })))
+  await assertSucceeds(getDoc(event))
+  await assertFails(setDoc(doc(alice, `${applicationPath('alice')}/events/invalid-event`), timedEventData({
+    endAt: Timestamp.fromDate(new Date('2026-12-05T15:00:00Z')),
+  })))
+
+  const bob = testEnvironment.authenticatedContext('bob').firestore()
+  await assertFails(getDoc(doc(bob, `${applicationPath('alice')}/events/event-1`)))
+  await assertFails(setDoc(doc(bob, `${applicationPath('alice')}/events/event-2`), timedEventData()))
+
+  await assertSucceeds(updateDoc(application, {
+    isArchived: true,
+    archivedAt: serverTimestamp(),
+    archiveToken: 'deleting-archive',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(updateDoc(application, {
+    eventsDeletionToken: 'delete-token',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(application, {
+    isArchived: false,
+    archivedAt: null,
+    archiveToken: null,
+    restoreToken: 'restore-while-deleting',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(setDoc(doc(alice, `${applicationPath('alice')}/events/event-2`), timedEventData()))
+  await assertFails(setDoc(doc(alice, `${applicationPath('alice')}/events/invalid-all-day`), timedEventData({
+    allDay: true,
+    startAt: null,
+    endAt: null,
+    startDate: '2026-12-05',
+    endDate: '2026-12-05',
+    timeZone: null,
+  })))
+  await assertFails(updateDoc(event, {
+    title: 'Changed while deleting',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(deleteDoc(event))
+  await assertSucceeds(deleteDoc(allDayEvent))
   await assertSucceeds(deleteDoc(application))
 })
 
@@ -622,6 +703,10 @@ test('bulk deletion is atomic and cannot include active applications', async (te
       archiveToken: 'token-two',
       updatedAt: serverTimestamp(),
     }),
+  ])
+  await Promise.all([
+    updateDoc(archivedOne, { eventsDeletionToken: 'token-one-delete', updatedAt: serverTimestamp() }),
+    updateDoc(archivedTwo, { eventsDeletionToken: 'token-two-delete', updatedAt: serverTimestamp() }),
   ])
   const mixedBatch = writeBatch(alice)
   mixedBatch.delete(archivedOne)

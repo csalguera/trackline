@@ -87,4 +87,4 @@ export type ApplicationInput = {
 export type ApplicationUpdate = Omit<ApplicationInput, 'stage' | 'stageId'>
 
 export type Page = 'board' | 'archive' | 'settings'
-export type Modal = 'add' | 'edit' | 'details' | 'event' | 'quick' | null
+export type Modal = 'add' | 'edit' | 'details' | 'quick' | null

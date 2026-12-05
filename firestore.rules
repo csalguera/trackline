@@ -114,6 +114,35 @@ service cloud.firestore {
         );
     }
 
+    function validEventsDeletionToken(data) {
+        return data.get('eventsDeletionToken', null) == null
+          || (
+            data.eventsDeletionToken is string
+            && data.eventsDeletionToken.size() > 0
+            && data.eventsDeletionToken.size() <= 100
+          );
+    }
+
+    function validEventsDeletionTransition() {
+        let existingToken = resource.data.get('eventsDeletionToken', null);
+        let nextToken = request.resource.data.get('eventsDeletionToken', null);
+        return existingToken == nextToken
+          || (
+            existingToken == null
+            && nextToken is string
+            && request.resource.data.get('isArchived', false) == true
+          );
+    }
+
+    function deletionLockPreserved() {
+        return resource.data.get('eventsDeletionToken', null) == null
+          || (
+            request.resource.data.get('eventsDeletionToken', null)
+              == resource.data.get('eventsDeletionToken', null)
+            && request.resource.data.get('isArchived', false) == true
+          );
+    }
+
     function archiveStateUnchanged() {
       return request.resource.data.get('isArchived', false) == resource.data.get('isArchived', false)
         && request.resource.data.get('archivedAt', null) == resource.data.get('archivedAt', null)
@@ -156,7 +185,7 @@ service cloud.firestore {
           'company', 'role', 'location', 'stage', 'stageId', 'date',
           'jobPostingUrl', 'description', 'deadline', 'deadlineAt',
           'notes', 'noteEntries', 'stageHistory', 'logo', 'tone',
-          'salary', 'type', 'createdAt', 'updatedAt',
+          'salary', 'type', 'createdAt', 'updatedAt', 'eventsDeletionToken',
           'isArchived', 'archivedAt', 'archiveToken', 'restoreToken'
         ])
         && data.keys().hasAll([
@@ -201,7 +230,8 @@ service cloud.firestore {
         && validOptionalText(data.type, 100)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
-        && validArchiveState(data);
+        && validArchiveState(data)
+        && validEventsDeletionToken(data);
     }
 
     function validUserPreferences(data) {
@@ -264,6 +294,7 @@ service cloud.firestore {
         && request.resource.data.archivedAt == null
         && request.resource.data.archiveToken == null
         && request.resource.data.restoreToken == null
+        && request.resource.data.get('eventsDeletionToken', null) == null
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if ownsUserData(uid)
@@ -274,11 +305,92 @@ service cloud.firestore {
             && request.resource.data.stageId == resource.data.stageId
         )
         && validArchiveTransition()
+        && validEventsDeletionTransition()
+        && deletionLockPreserved()
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.updatedAt == request.time;
       allow delete: if ownsUserData(uid)
         && resource.data.get('isArchived', false) == true
+        && resource.data.get('eventsDeletionToken', null) is string
         && validArchiveState(resource.data);
+
+      match /events/{eventId} {
+        function parentExists() {
+          return exists(/databases/$(database)/documents/users/$(uid)/applications/$(applicationId));
+        }
+
+        function parentIsUnlocked() {
+          return parentExists()
+            && get(/databases/$(database)/documents/users/$(uid)/applications/$(applicationId))
+              .data.get('eventsDeletionToken', null) == null;
+        }
+
+        function validEvent(data) {
+          return data.keys().hasOnly([
+              'title', 'kind', 'allDay', 'startAt', 'endAt', 'startDate',
+              'endDate', 'timeZone', 'location', 'notes', 'createdAt', 'updatedAt'
+            ])
+            && data.keys().hasAll([
+              'title', 'kind', 'allDay', 'startAt', 'endAt', 'startDate',
+              'endDate', 'timeZone', 'location', 'notes', 'createdAt', 'updatedAt'
+            ])
+            && data.title is string
+            && data.title.size() > 0
+            && data.title.size() <= 120
+            && data.kind in ['interview', 'assessment', 'follow-up', 'other']
+            && data.allDay is bool
+            && (
+              (
+                data.allDay == true
+                && data.startAt == null
+                && data.endAt == null
+                && data.startDate is string
+                && data.startDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+                && data.endDate is string
+                && data.endDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+                && data.endDate > data.startDate
+                && data.timeZone == null
+              )
+              || (
+                data.allDay == false
+                && data.startAt is timestamp
+                && data.endAt is timestamp
+                && data.endAt > data.startAt
+                && data.startDate == null
+                && data.endDate == null
+                && data.timeZone is string
+                && data.timeZone.size() > 0
+                && data.timeZone.size() <= 100
+              )
+            )
+            && data.location is string
+            && data.location.size() <= 200
+            && data.notes is string
+            && data.notes.size() <= 2000
+            && data.createdAt is timestamp
+            && data.updatedAt is timestamp;
+        }
+
+        allow read: if ownsUserData(uid) && parentExists();
+        allow create: if ownsUserData(uid)
+          && parentIsUnlocked()
+          && validEvent(request.resource.data)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if ownsUserData(uid)
+          && parentIsUnlocked()
+          && validEvent(request.resource.data)
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if ownsUserData(uid)
+          && parentExists()
+          && (
+            get(/databases/$(database)/documents/users/$(uid)/applications/$(applicationId))
+              .data.get('eventsDeletionToken', null) == null
+            || get(/databases/$(database)/documents/users/$(uid)/applications/$(applicationId))
+              .data.get('isArchived', false) == true
+          );
+      }
     }
   }
 }

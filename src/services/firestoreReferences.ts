@@ -11,6 +11,11 @@ export function getApplicationsCollection(uid: string) {
   return collection(getFirestoreDatabase(), 'users', uid, 'applications')
 }
 
+export function getApplicationEventsCollection(uid: string, applicationId: string) {
+  if (!applicationId) throw new Error('An application is required to access its events.')
+  return collection(getApplicationsCollection(uid), applicationId, 'events')
+}
+
 export function getBoardConfigurationReference(uid: string) {
   if (!uid) throw new Error('An authenticated user is required to access the hiring board.')
   return doc(getFirestoreDatabase(), 'users', uid, 'settings', 'board')

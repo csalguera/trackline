@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SetStateAction } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './components/Icon'
+import { ApplicationEvents } from './components/ApplicationEvents'
 import { BoardManagementDialogs, type BoardManagementRequest } from './components/BoardManagementDialogs'
 import { useBoardConfiguration } from './hooks/useBoardConfiguration'
 import { getStagesForColumn, getStageColorStyle } from './utils/boardConfiguration.mjs'
@@ -705,7 +706,6 @@ function AuthenticatedApp({ user }: { user: User }) {
           tab={detailTab}
           setTab={setDetailTab}
           onClose={() => setModal(null)}
-          onEvent={() => setModal('event')}
         onEdit={() => setModal('edit')}
           onArchive={() => archiveApp(selected.id)}
           stageOptions={availableStages}
@@ -714,6 +714,8 @@ function AuthenticatedApp({ user }: { user: User }) {
           onSaveNote={saveNote}
           onDeleteNote={deleteNote}
           onDeleteStage={requestStageRemoval}
+          uid={user.uid}
+          notify={(message) => notify(message)}
         />
       )}
       {modal === 'add' && <ApplicationForm
@@ -732,7 +734,6 @@ function AuthenticatedApp({ user }: { user: User }) {
         onClose={() => setModal('details')}
         onSave={handleUpdateApplication}
       />}
-      {modal === 'event' && selected && <EventModal app={selected} timeZone={timeZone} onClose={() => setModal('details')} onSave={() => { setModal('details'); notify('Calendar events are not saved in this version') }} />}
       {modal === 'quick' && <QuickAdd status={importStatus} setStatus={setImportStatus} stageOptions={availableStages} onClose={() => setModal(null)} onManual={() => setModal('add')} onSave={handleQuickAdd} />}
       {stageRemoval && <RemoveStageDialog stage={stageRemoval.entry.stage} onClose={() => setStageRemoval(null)} onConfirm={confirmStageRemoval} />}
       {restoreStageSelection && <RestoreDestinationDialog
@@ -1572,15 +1573,21 @@ function GoalsWidget({ progress, status, onConfigure }: {
   return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{count}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${status === 'ready' ? progress.progressPercentage : 0}%` }} /></div><p aria-live="polite">{message}</p></section>
 }
 
-function DetailsModal({ app, configuration, tab, setTab, onClose, onEvent, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; onClose: () => void; onEvent: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void }) {
+function DetailsModal({ app, configuration, tab, setTab, onClose, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage, uid, notify }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; onClose: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void; uid: string; notify: (message: string) => void }) {
   const [noteEditor, setNoteEditor] = useState<{ id?: string; title: string; body: string } | null>(null)
   const [noteMenu, setNoteMenu] = useState<string | null>(null)
   const [timelineMenu, setTimelineMenu] = useState<string | null>(null)
+  const [createEventRequest, setCreateEventRequest] = useState(0)
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title?: string; body: string } | null>(null)
   const [isDeletingNote, setIsDeletingNote] = useState(false)
   const [deleteNoteError, setDeleteNoteError] = useState('')
   const { menuRef: noteMenuRef, triggerRef: noteMenuTriggerRef } = useDismissibleMenu(noteMenu !== null, () => setNoteMenu(null))
   const { menuRef: timelineMenuRef, triggerRef: timelineMenuTriggerRef } = useDismissibleMenu(timelineMenu !== null, () => setTimelineMenu(null))
+  const acknowledgeEventRequest = useCallback(() => setCreateEventRequest(0), [])
+  const requestCreateEvent = () => {
+    setTab('Events')
+    setCreateEventRequest((request) => request + 1)
+  }
   const notes = [...getNotes(app)].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
   const history = getStageHistory(app)
 
@@ -1600,12 +1607,12 @@ function DetailsModal({ app, configuration, tab, setTab, onClose, onEvent, onEdi
 
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="detail-drawer" onMouseDown={(e) => e.stopPropagation()}>
     <div className="drawer-header"><div className="detail-company"><span className={`company-logo large ${app.tone}`}>{app.logo}</span><div><span>{app.company}</span><h2>{app.role}</h2><small>{app.location}</small></div></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
-    <div className="detail-actions"><button className="primary-button" onClick={onEvent}><Icon name="calendar" />Add event</button><select value={app.stageId} onChange={(e) => onMove(e.target.value)}>{stageOptions.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</select><button className="icon-button" onClick={onArchive} aria-label="Archive"><Icon name="archive" /></button></div>
+    <div className="detail-actions"><button className="primary-button" onClick={requestCreateEvent}><Icon name="calendar" />Add event</button><select value={app.stageId} onChange={(e) => onMove(e.target.value)}>{stageOptions.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</select><button className="icon-button" onClick={onArchive} aria-label="Archive"><Icon name="archive" /></button></div>
     <div className="tabs">{['Overview', 'Notes', 'Timeline', 'Events'].map((item) => <button className={tab === item ? 'active' : ''} onClick={() => setTab(item)} key={item}>{item}{item === 'Notes' && <span>{app.notes}</span>}</button>)}</div>
     <div className="detail-content">
       {tab === 'Overview' && <><div className="detail-section"><div className="section-heading"><h3>Application details</h3><button onClick={onEdit}><Icon name="edit" size={15} />Edit</button></div><dl className="detail-grid"><div><dt>Company</dt><dd>{app.company}</dd></div><div><dt>Employment type</dt><dd>{app.type || 'Not specified'}</dd></div><div><dt>Location</dt><dd>{app.location}</dd></div><div><dt>Compensation</dt><dd>{app.salary || 'Not specified'}</dd></div><div><dt>Application date</dt><dd>{app.date || 'Not yet applied'}</dd></div><div><dt>Current stage</dt><dd><span className="stage-pill" style={{ color: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').color, backgroundColor: getStageColorStyle(configuration.stagesById[app.stageId]?.color || 'slate').background }}>{app.stage}</span></dd></div></dl></div>
         <div className="detail-section"><div className="section-heading"><h3>Job posting</h3>{app.jobPostingUrl && <a className="text-button" href={app.jobPostingUrl} target="_blank" rel="noreferrer"><Icon name="link" size={15} />Open original</a>}</div><p className="description">{app.description || 'No job description added.'}</p></div>
-        <div className="detail-section"><div className="section-heading"><h3>Next up</h3></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>{app.stage === 'Assessment' ? 'Assessment deadline' : 'Interview'}</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div><button onClick={onEvent}>Edit</button></div> : <div className="empty-inline">No upcoming events. <button onClick={onEvent}>Add one</button></div>}</div></>}
+        <div className="detail-section"><div className="section-heading"><h3>Next up</h3></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>{app.stage === 'Assessment' ? 'Assessment deadline' : 'Interview'}</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div><button onClick={requestCreateEvent}>Add event</button></div> : <div className="empty-inline">No upcoming events. <button onClick={requestCreateEvent}>Add one</button></div>}</div></>}
       {tab === 'Notes' && <div className="detail-section notes-section"><div className="section-heading"><h3>Notes</h3>{!noteEditor && <button onClick={() => setNoteEditor({ title: '', body: '' })}><Icon name="plus" size={15} />Add note</button>}</div>
         {noteEditor && <NoteEditor note={noteEditor} onCancel={() => setNoteEditor(null)} onSave={async (note) => { await onSaveNote(app.id, note); setNoteEditor(null) }} />}
         <div className="notes-list">{notes.map((note) => <article className="note-card" key={note.id}>
@@ -1625,7 +1632,15 @@ function DetailsModal({ app, configuration, tab, setTab, onClose, onEvent, onEdi
         })}
         <div className="timeline-entry activity-entry"><span /><div><b>Application created</b><small>Activity · {formatTimestamp(app.createdAt || '2025-05-08T09:14:00-07:00', timeZone)}</small></div></div>
       </div></div>}
-      {tab === 'Events' && <div className="detail-section"><div className="section-heading"><h3>Events</h3><button onClick={onEvent}><Icon name="plus" size={15} />Create event</button></div>{app.deadlineAt ? <div className="next-event"><span><Icon name="calendar" /></span><div><b>Upcoming interview</b><p>{formatTimestamp(app.deadlineAt, timeZone)}</p></div></div> : <div className="empty-state"><Icon name="calendar" size={28} /><h4>No events yet</h4><p>Schedule an interview, assessment, or follow-up.</p><button className="secondary-button" onClick={onEvent}>Create event</button></div>}</div>}
+      {tab === 'Events' && <div className="detail-section"><ApplicationEvents
+        key={`${uid}:${app.id}`}
+        uid={uid}
+        applicationId={app.id}
+        timeZone={timeZone}
+        createRequest={createEventRequest}
+        onCreateRequestHandled={acknowledgeEventRequest}
+        onNotify={notify}
+      /></div>}
     </div>
   </section>{deleteTarget && <DeleteNoteDialog
     title={deleteTarget.title}
@@ -1755,18 +1770,6 @@ function ApplicationForm({ application, initialStage, configuration, stageOption
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-footer"><button className="secondary-button" type="button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={isSaving}>{isSaving ? 'Saving…' : application ? 'Save changes' : 'Add application'}</button></div>
     </form>
-  </section></div>
-}
-
-function EventModal({ app, timeZone, onClose, onSave }: { app: Application; timeZone: string; onClose: () => void; onSave: () => void }) {
-  const [type, setType] = useState('Interview')
-  const [eventTimeZone, setEventTimeZone] = useState(timeZone)
-  const timeZoneOptions = Array.from(new Set([timeZone, detectBrowserTimeZone(), ...commonTimeZones]))
-  return <div className="modal-backdrop center" onMouseDown={onClose}><section className="dialog" onMouseDown={(e) => e.stopPropagation()}>
-    <div className="dialog-header"><div><h2>Create calendar event</h2><p>For {app.company} · {app.role}</p></div><button className="icon-button" onClick={onClose}><Icon name="close" /></button></div>
-    <div className="calendar-connected"><span className="google-calendar-icon"><Icon name="calendar" /></span><div><b>Google Calendar</b><small>Calendar integration is not configured.</small></div><span className="not-connected">Not connected</span></div>
-    <div className="form-grid"><label className="full">Event type<select value={type} onChange={(e) => setType(e.target.value)}><option>Interview</option><option>Skills Assessment</option><option>Follow-up</option><option>Other</option></select></label><label className="full">Event title<input value={`${type} · ${app.company}`} readOnly /></label><label>{type === 'Skills Assessment' ? 'Deadline date' : 'Date'}<input type="date" defaultValue="2026-11-05" /></label><label>{type === 'Skills Assessment' ? 'Cutoff time' : 'Start time'}<input type="time" defaultValue="13:30" /></label>{type !== 'Skills Assessment' && <label>Duration<select><option>30 minutes</option><option>45 minutes</option><option>1 hour</option><option>1.5 hours</option></select></label>}<label>Time zone<select value={eventTimeZone} onChange={(event) => setEventTimeZone(event.target.value)}>{timeZoneOptions.map((zone) => <option key={zone} value={zone}>{timeZoneLabel(zone)}</option>)}</select></label><label className="full">Reminder<select><option>30 minutes before</option><option>1 hour before</option><option>1 day before</option><option>No reminder</option></select></label></div>
-    <div className="dialog-footer"><button className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" onClick={onSave}><Icon name="calendar" />Add to Google Calendar</button></div>
   </section></div>
 }
 

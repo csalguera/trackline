@@ -1,11 +1,16 @@
 import { FirebaseError } from 'firebase/app'
 import {
   Timestamp,
+  collection,
   doc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
   runTransaction,
   serverTimestamp,
   updateDoc,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore'
 import { getApplicationsCollection, getBoardConfigurationReference, getFirestoreDatabase } from './firestoreReferences'
@@ -29,10 +34,10 @@ export class NoteOperationError extends Error {
 }
 
 export class ArchiveOperationError extends Error {
-  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications' | 'stage-deleted'
+  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications' | 'stage-deleted' | 'deletion-in-progress'
 
   constructor(
-    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications' | 'stage-deleted',
+    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications' | 'stage-deleted' | 'deletion-in-progress',
     message: string,
   ) {
     super(message)
@@ -347,6 +352,9 @@ export async function restoreApplication(
     if (data.isArchived !== true) {
       throw new ArchiveOperationError('not-archived', 'This application is no longer archived.')
     }
+    if (data.eventsDeletionToken != null) {
+      throw new ArchiveOperationError('deletion-in-progress', 'This application is being permanently deleted and cannot be restored.')
+    }
     if (expectedArchiveToken && data.archiveToken !== expectedArchiveToken) {
       throw new ArchiveOperationError('archive-changed', 'This application was archived again after the Undo action. Refresh the archive and try again.')
     }
@@ -405,20 +413,61 @@ export async function permanentlyDeleteApplications(uid: string, ids: string[]):
   const database = getFirestoreDatabase()
   const applications = getApplicationsCollection(uid)
   const applicationRefs = uniqueIds.map((id) => doc(applications, id))
+  const deletionTokens = new Map<string, string>(uniqueIds.map((id) => [id, crypto.randomUUID()]))
 
   await runTransaction(database, async (transaction) => {
     const snapshots = await Promise.all(applicationRefs.map((applicationRef) => transaction.get(applicationRef)))
-    for (const snapshot of snapshots) {
+    for (const [index, snapshot] of snapshots.entries()) {
       if (!snapshot.exists()) {
         throw new ArchiveOperationError('application-not-found', 'One or more applications could not be found. Refresh the archive and try again.')
       }
-      if (snapshot.data().isArchived !== true) {
+      const data = snapshot.data()
+      if (data.isArchived !== true) {
         throw new ArchiveOperationError('not-archived', 'Only archived applications can be permanently deleted.')
+      }
+      const id = uniqueIds[index]
+      const generatedToken = deletionTokens.get(id)
+      if (!generatedToken) throw new Error('An application deletion token could not be generated.')
+      const token = typeof data.eventsDeletionToken === 'string' ? data.eventsDeletionToken : generatedToken
+      deletionTokens.set(id, token)
+      transaction.update(applicationRefs[index], {
+        eventsDeletionToken: token,
+        updatedAt: serverTimestamp(),
+      })
+    }
+  })
+
+  try {
+    for (const applicationRef of applicationRefs) {
+      const events = collection(applicationRef, 'events')
+      while (true) {
+        const snapshot = await getDocs(query(events, limit(450)))
+        if (snapshot.empty) break
+        const batch = writeBatch(database)
+        snapshot.docs.forEach((event) => batch.delete(event.ref))
+        await batch.commit()
       }
     }
 
-    for (const applicationRef of applicationRefs) transaction.delete(applicationRef)
-  })
+    await runTransaction(database, async (transaction) => {
+      const snapshots = await Promise.all(applicationRefs.map((applicationRef) => transaction.get(applicationRef)))
+      for (const [index, snapshot] of snapshots.entries()) {
+        const id = uniqueIds[index]
+        if (!snapshot.exists() || snapshot.data().isArchived !== true
+          || snapshot.data().eventsDeletionToken !== deletionTokens.get(id)) {
+          throw new ArchiveOperationError('archive-changed', 'One or more applications changed during permanent deletion. Refresh the archive and try again.')
+        }
+      }
+      for (const applicationRef of applicationRefs) transaction.delete(applicationRef)
+    })
+  } catch (error) {
+    if (error instanceof ArchiveOperationError) throw error
+    const detail = error instanceof Error ? ` ${error.message}` : ''
+    throw new ArchiveOperationError(
+      'deletion-in-progress',
+      `Permanent deletion is incomplete. The archived applications are locked; retry permanent deletion to finish safely.${detail}`,
+    )
+  }
 }
 
 export async function permanentlyDeleteApplication(uid: string, id: string): Promise<void> {

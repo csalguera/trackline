@@ -10,6 +10,7 @@ import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } fr
 import type { User } from 'firebase/auth'
 import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
 import { getNotes, getStageHistory, getUserStorageKey } from './utils/applications'
+import { createUndoActionStateUpdater, type UndoAction } from './utils/undoActionState.mjs'
 import { getApplicationErrorMessage, getArchiveErrorMessage, getNoteErrorMessage } from './services/applicationService'
 
 function Logo() {
@@ -58,7 +59,7 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [toastIsError, setToastIsError] = useState(false)
   const toastTimer = useRef<number | null>(null)
   const [undoApplication, setUndoApplication] = useState<Application | null>(null)
-  const [undoAction, setUndoAction] = useState<(() => Promise<string>) | null>(null)
+  const [undoAction, setUndoAction] = useState<UndoAction | null>(null)
   const [isUndoing, setIsUndoing] = useState(false)
   const [backwardMove, setBackwardMove] = useState<{ app: Application; destination: string; nextHistory: StageHistoryEntry[]; removed: StageHistoryEntry[] } | null>(null)
   const [stageRemoval, setStageRemoval] = useState<{ app: Application; entry: StageHistoryEntry } | null>(null)
@@ -140,7 +141,7 @@ function AuthenticatedApp({ user }: { user: User }) {
     setToast(message)
     setToastIsError(isError)
     setUndoApplication(undo)
-    setUndoAction(onUndo || null)
+    setUndoAction(createUndoActionStateUpdater(onUndo))
     const timer = window.setTimeout(() => {
       if (toastTimer.current !== timer) return
       toastTimer.current = null
@@ -592,7 +593,7 @@ type DashboardProps = {
   applications: Application[]; stageOptions: string[]; timeZone: string; query: string; setQuery: (v: string) => void
   filterOpen: boolean; setFilterOpen: (v: boolean) => void; filterStage: string; setFilterStage: (v: string) => void
   onAdd: () => void; onAddToStage: (stage: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: string, stage: string) => void
-  onArchive: (id: string) => void; dragged: string | null; setDragged: (id: string | null) => void
+  onArchive: (id: string) => Promise<void>; dragged: string | null; setDragged: (id: string | null) => void
   goalsEnabled: boolean; goalTarget: number; onConfigureGoals: () => void
 }
 
@@ -714,7 +715,11 @@ function Dashboard(props: DashboardProps) {
               {!singleColumn && <button className="add-stage"><Icon name="plus" />Add stage</button>}
             </div>
           </div>
-          {props.dragged !== null && <div className="archive-drop" onDragOver={(e) => e.preventDefault()} onDrop={() => props.onArchive(props.dragged!)}><span><Icon name="archive" /></span><b>Drop to archive</b></div>}
+          {props.dragged !== null && <div className="archive-drop" onDragOver={(event) => event.preventDefault()} onDrop={async (event) => {
+            event.preventDefault()
+            const applicationId = event.dataTransfer.getData('appId')
+            if (applicationId) await props.onArchive(applicationId)
+          }}><span><Icon name="archive" /></span><b>Drop to archive</b></div>}
         </section>
         <aside className="widgets">
           <UpcomingEvents />
@@ -729,7 +734,7 @@ function Dashboard(props: DashboardProps) {
   )
 }
 
-function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequestMove, onMove, onArchive, setDragged }: { stage: string; items: Application[]; mobile: boolean; timeZone: string; onAdd: (stage: string) => void; onDetails: (app: Application) => void; onRequestMove: (app: Application) => void; onMove: (id: string, stage: string) => void; onArchive: (id: string) => void; setDragged: (id: string | null) => void }) {
+function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequestMove, onMove, onArchive, setDragged }: { stage: string; items: Application[]; mobile: boolean; timeZone: string; onAdd: (stage: string) => void; onDetails: (app: Application) => void; onRequestMove: (app: Application) => void; onMove: (id: string, stage: string) => void; onArchive: (id: string) => Promise<void>; setDragged: (id: string | null) => void }) {
   const [menu, setMenu] = useState<string | null>(null)
   const [columnMenu, setColumnMenu] = useState(false)
   const cardMenuRef = useDismissibleMenu(menu !== null, () => setMenu(null))
@@ -743,7 +748,7 @@ function KanbanColumn({ stage, items, mobile, timeZone, onAdd, onDetails, onRequ
             {menu === app.id && <div className="card-menu" ref={cardMenuRef}>
               <button onClick={(e) => { e.stopPropagation(); onDetails(app); setMenu(null) }}><Icon name="edit" />View details</button>
               <button onClick={(e) => { e.stopPropagation(); onRequestMove(app); setMenu(null) }}><Icon name="arrow" />Move to…</button>
-              <button className="danger-text" onClick={(e) => { e.stopPropagation(); onArchive(app.id); setMenu(null) }}><Icon name="archive" />Archive</button>
+              <button className="danger-text" onClick={(e) => { e.stopPropagation(); void onArchive(app.id); setMenu(null) }}><Icon name="archive" />Archive</button>
             </div>}
           </div>
           <h4>{app.company}</h4><p>{app.role}</p><div className="location">{app.location}</div>

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore'
+import { deleteDoc, doc, getDoc, runTransaction, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore'
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing'
 
 const projectId = 'demo-trackline'
@@ -146,7 +146,11 @@ test('owners can archive and restore without changing stage history', async (tes
   const application = doc(alice, applicationPath('alice'))
   const noteCreatedAt = Timestamp.now()
   const noteEditedAt = Timestamp.now()
+  const firstStageAt = Timestamp.now()
+  const currentStageAt = Timestamp.now()
   await assertSucceeds(setDoc(application, applicationData({
+    stage: 'Applied',
+    stageId: 'applied',
     notes: 1,
     noteEntries: [{
       id: 'preserved-note',
@@ -155,20 +159,31 @@ test('owners can archive and restore without changing stage history', async (tes
       createdAt: noteCreatedAt,
       editedAt: noteEditedAt,
     }],
+    stageHistory: [
+      { id: 'created', stage: 'Interested', stageId: 'interested', recordedAt: firstStageAt },
+      { id: 'applied', stage: 'Applied', stageId: 'applied', recordedAt: currentStageAt },
+    ],
   })))
   const before = (await getDoc(application)).data()
 
-  await assertSucceeds(updateDoc(application, {
-    isArchived: true,
-    archivedAt: serverTimestamp(),
-    archiveToken: 'archive-operation-1',
-    updatedAt: serverTimestamp(),
+  await assertSucceeds(runTransaction(alice, async (transaction) => {
+    const snapshot = await transaction.get(application)
+    if (!snapshot.exists()) throw new Error('The application must exist before archiving.')
+    transaction.update(application, {
+      isArchived: true,
+      archivedAt: serverTimestamp(),
+      archiveToken: 'archive-operation-1',
+      updatedAt: serverTimestamp(),
+    })
   }))
   const archived = (await getDoc(application)).data()
   assertArchived(archived)
-  if (archived.stage !== before.stage || archived.stageId !== before.stageId
-    || archived.stageHistory[0].id !== before.stageHistory[0].id) {
-    throw new Error('Archiving changed hiring-stage data.')
+  if (!archived.createdAt.isEqual(before.createdAt)
+    || archived.stage !== before.stage || archived.stageId !== before.stageId
+    || archived.stageHistory.length !== before.stageHistory.length
+    || archived.stageHistory.some((entry, index) => entry.id !== before.stageHistory[index].id
+      || !entry.recordedAt.isEqual(before.stageHistory[index].recordedAt))) {
+    throw new Error('Archiving changed creation or hiring-stage data.')
   }
   if (archived.noteEntries[0].id !== 'preserved-note'
     || !archived.noteEntries[0].createdAt.isEqual(noteCreatedAt)
@@ -188,17 +203,26 @@ test('owners can archive and restore without changing stage history', async (tes
     archiveToken: 'changed-by-unrelated-edit',
     updatedAt: serverTimestamp(),
   }))
-  await assertSucceeds(updateDoc(application, {
-    isArchived: false,
-    archivedAt: null,
-    archiveToken: null,
-    updatedAt: serverTimestamp(),
+  await assertSucceeds(runTransaction(alice, async (transaction) => {
+    const snapshot = await transaction.get(application)
+    if (!snapshot.exists() || snapshot.data().isArchived !== true) {
+      throw new Error('The application must be archived before restoration.')
+    }
+    transaction.update(application, {
+      isArchived: false,
+      archivedAt: null,
+      archiveToken: null,
+      updatedAt: serverTimestamp(),
+    })
   }))
   const restored = (await getDoc(application)).data()
   if (restored.isArchived !== false || restored.archivedAt !== null || restored.archiveToken !== null) {
     throw new Error('Restoration did not clear archive metadata.')
   }
-  if (restored.stageHistory[0].id !== before.stageHistory[0].id) {
+  if (!restored.createdAt.isEqual(before.createdAt)
+    || restored.stageHistory.length !== before.stageHistory.length
+    || restored.stageHistory.some((entry, index) => entry.id !== before.stageHistory[index].id
+      || !entry.recordedAt.isEqual(before.stageHistory[index].recordedAt))) {
     throw new Error('Restoration changed hiring-stage history.')
   }
   if (restored.noteEntries[0].id !== 'preserved-note'

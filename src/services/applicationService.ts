@@ -32,10 +32,10 @@ export class NoteOperationError extends Error {
 }
 
 export class ArchiveOperationError extends Error {
-  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed'
+  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications'
 
   constructor(
-    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed',
+    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed' | 'too-many-applications',
     message: string,
   ) {
     super(message)
@@ -307,21 +307,38 @@ export async function restoreApplication(uid: string, id: string, expectedArchiv
   return restoreToken
 }
 
-export async function permanentlyDeleteApplication(uid: string, id: string): Promise<void> {
+const maxApplicationsPerDelete = 500
+
+export async function permanentlyDeleteApplications(uid: string, ids: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(ids))
+  if (uniqueIds.length === 0) {
+    throw new ArchiveOperationError('application-not-found', 'Select at least one archived application to delete.')
+  }
+  if (uniqueIds.length > maxApplicationsPerDelete) {
+    throw new ArchiveOperationError('too-many-applications', `Delete no more than ${maxApplicationsPerDelete} applications at a time.`)
+  }
+
   const database = getFirestore()
-  const applicationRef = doc(getApplicationsCollection(uid), id)
+  const applications = getApplicationsCollection(uid)
+  const applicationRefs = uniqueIds.map((id) => doc(applications, id))
 
   await runTransaction(database, async (transaction) => {
-    const snapshot = await transaction.get(applicationRef)
-    if (!snapshot.exists()) {
-      throw new ArchiveOperationError('application-not-found', 'This application could not be found. Refresh the archive and try again.')
-    }
-    if (snapshot.data().isArchived !== true) {
-      throw new ArchiveOperationError('not-archived', 'Only archived applications can be permanently deleted.')
+    const snapshots = await Promise.all(applicationRefs.map((applicationRef) => transaction.get(applicationRef)))
+    for (const snapshot of snapshots) {
+      if (!snapshot.exists()) {
+        throw new ArchiveOperationError('application-not-found', 'One or more applications could not be found. Refresh the archive and try again.')
+      }
+      if (snapshot.data().isArchived !== true) {
+        throw new ArchiveOperationError('not-archived', 'Only archived applications can be permanently deleted.')
+      }
     }
 
-    transaction.delete(applicationRef)
+    for (const applicationRef of applicationRefs) transaction.delete(applicationRef)
   })
+}
+
+export async function permanentlyDeleteApplication(uid: string, id: string): Promise<void> {
+  await permanentlyDeleteApplications(uid, [id])
 }
 
 function validateNote(title: string, body: string) {
@@ -518,5 +535,6 @@ export function getArchiveErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message === 'Cloud Firestore is not configured for this application.') {
     return 'Cloud Firestore is not configured. Check the Firebase project setup.'
   }
+  if (error instanceof Error && error.name === 'Error' && error.message) return error.message
   return 'The archive operation could not be completed. Please try again.'
 }

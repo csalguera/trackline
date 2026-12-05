@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
-import { deleteDoc, doc, getDoc, runTransaction, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore'
+import { deleteDoc, doc, getDoc, runTransaction, serverTimestamp, setDoc, Timestamp, updateDoc, writeBatch } from 'firebase/firestore'
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing'
 
 const projectId = 'demo-trackline'
@@ -476,6 +476,47 @@ test('owners can permanently delete archived applications but not active ones', 
     updatedAt: serverTimestamp(),
   }))
   await assertSucceeds(deleteDoc(application))
+})
+
+test('bulk deletion is atomic and cannot include active applications', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const archivedOne = doc(alice, applicationPath('alice', 'archived-one'))
+  const archivedTwo = doc(alice, applicationPath('alice', 'archived-two'))
+  const active = doc(alice, applicationPath('alice', 'active'))
+  await Promise.all([
+    setDoc(archivedOne, applicationData()),
+    setDoc(archivedTwo, applicationData()),
+    setDoc(active, applicationData()),
+  ])
+  await Promise.all([
+    updateDoc(archivedOne, {
+      isArchived: true,
+      archivedAt: serverTimestamp(),
+      archiveToken: 'token-one',
+      updatedAt: serverTimestamp(),
+    }),
+    updateDoc(archivedTwo, {
+      isArchived: true,
+      archivedAt: serverTimestamp(),
+      archiveToken: 'token-two',
+      updatedAt: serverTimestamp(),
+    }),
+  ])
+  const mixedBatch = writeBatch(alice)
+  mixedBatch.delete(archivedOne)
+  mixedBatch.delete(active)
+  await assertFails(mixedBatch.commit())
+  if (!(await getDoc(archivedOne)).exists() || !(await getDoc(active)).exists()) {
+    throw new Error('A failed mixed batch partially deleted an application.')
+  }
+
+  const deleteBatch = writeBatch(alice)
+  deleteBatch.delete(archivedOne)
+  deleteBatch.delete(archivedTwo)
+  await assertSucceeds(deleteBatch.commit())
+  if ((await getDoc(archivedOne)).exists() || (await getDoc(archivedTwo)).exists()) {
+    throw new Error('The confirmed archived applications were not deleted.')
+  }
 })
 
 test('authenticated owners can persist embedded notes with a consistent count', async (testEnvironment) => {

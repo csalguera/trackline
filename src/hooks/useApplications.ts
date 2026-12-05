@@ -5,6 +5,7 @@ import {
   createApplicationNote,
   deleteApplicationNote,
   archiveApplication,
+  permanentlyDeleteApplications,
   permanentlyDeleteApplication,
   restoreApplication,
   subscribeToApplications,
@@ -66,7 +67,8 @@ export function useApplications(uid: string) {
   const archive = useCallback((id: string, expectedRestoreToken?: string) => archiveApplication(uid, id, expectedRestoreToken), [uid])
   const restore = useCallback((id: string, expectedArchiveToken?: string) => restoreApplication(uid, id, expectedArchiveToken), [uid])
   const permanentlyDelete = useCallback((id: string) => permanentlyDeleteApplication(uid, id), [uid])
+  const permanentlyDeleteMany = useCallback((ids: string[]) => permanentlyDeleteApplications(uid, ids), [uid])
   const retry = useCallback(() => setRetryCount((count) => count + 1), [])
 
-  return { applications, isLoading, error, create, update, updateStage, createNote, updateNote, deleteNote, archive, restore, permanentlyDelete, retry }
+  return { applications, isLoading, error, create, update, updateStage, createNote, updateNote, deleteNote, archive, restore, permanentlyDelete, permanentlyDeleteMany, retry }
 }

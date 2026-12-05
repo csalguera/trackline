@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react'
 import { Icon } from './components/Icon'
 import { getStageIndex, getStageId, stages } from './data/prototype'
 import { commonTimeZones } from './data/timezones'
@@ -14,6 +14,11 @@ import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/f
 import { getNotes, getStageHistory } from './utils/applications'
 import { DEFAULT_USER_PREFERENCES, isValidDailyApplicationGoal, isValidIanaTimeZone } from './utils/userSettings.mjs'
 import { createUndoActionStateUpdater, type UndoAction } from './utils/undoActionState.mjs'
+import {
+  getVisibleArchiveSelectionState,
+  reconcileArchiveSelection,
+  toggleVisibleArchiveSelection,
+} from './utils/archiveSelection.mjs'
 import { getApplicationErrorMessage, getArchiveErrorMessage, getNoteErrorMessage } from './services/applicationService'
 import { getUserSettingsErrorMessage } from './services/userSettingsService'
 
@@ -46,7 +51,7 @@ function AuthenticatedApp({ user }: { user: User }) {
     deleteNote: deleteApplicationNote,
     archive: archiveApplication,
     restore: restoreApplication,
-    permanentlyDelete: deleteArchivedApplication,
+    permanentlyDeleteMany: deleteArchivedApplications,
     retry: retryApplications,
   } = applicationStore
   const [page, setPage] = useState<Page>('board')
@@ -66,6 +71,7 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [undoApplication, setUndoApplication] = useState<Application | null>(null)
   const [undoAction, setUndoAction] = useState<UndoAction | null>(null)
   const [isUndoing, setIsUndoing] = useState(false)
+  const undoInProgress = useRef(false)
   const [backwardMove, setBackwardMove] = useState<{ app: Application; destination: string; nextHistory: StageHistoryEntry[]; removed: StageHistoryEntry[] } | null>(null)
   const [stageRemoval, setStageRemoval] = useState<{ app: Application; entry: StageHistoryEntry } | null>(null)
   const [mobileNav, setMobileNav] = useState(false)
@@ -237,7 +243,8 @@ function AuthenticatedApp({ user }: { user: User }) {
   }
 
   const handleUndo = async () => {
-    if (isUndoing) return
+    if (isUndoing || undoInProgress.current) return
+    undoInProgress.current = true
     setIsUndoing(true)
     try {
       if (undoAction) {
@@ -247,8 +254,9 @@ function AuthenticatedApp({ user }: { user: User }) {
         if (saved) notify('Application move undone')
       }
     } catch (error) {
-      notify(getArchiveErrorMessage(error), null, true)
+      notify(error instanceof Error && error.name === 'Error' ? error.message : getArchiveErrorMessage(error), null, true)
     } finally {
+      undoInProgress.current = false
       setIsUndoing(false)
     }
   }
@@ -315,17 +323,18 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
   }
 
-  const restoreMany = async (ids: string[]) => {
+  const restoreMany = async (ids: string[], restoreAll = false) => {
     const selectedApps = Array.from(new Set(ids))
       .map((id) => archivedApplications.find((app) => app.id === id))
       .filter((app): app is Application => Boolean(app))
+    if (selectedApps.length === 0) return
     const results = await Promise.all(selectedApps.map(async (app) => {
-      if (!beginArchiveWrite(app.id)) return { app, error: new Error('This application is already being updated.') }
+      if (!beginArchiveWrite(app.id)) return { app, restoreToken: null, error: new Error('This application is already being updated.') }
       try {
-        await restoreApplication(app.id)
-        return { app, error: null }
+        const restoreToken = await restoreApplication(app.id)
+        return { app, restoreToken, error: null }
       } catch (error) {
-        return { app, error }
+        return { app, restoreToken: null, error }
       } finally {
         finishArchiveWrite(app.id)
       }
@@ -335,25 +344,66 @@ function AuthenticatedApp({ user }: { user: User }) {
       setArchiveSelection((selection) => selection.filter((id) => !restoredIds.has(id)))
     }
     const failures = results.filter((result) => result.error)
-    if (failures.length === 0 && restoredIds.size > 0) {
-      notify(`${restoredIds.size} application${restoredIds.size === 1 ? '' : 's'} restored`)
-    } else if (failures.length > 0) {
-      const summary = restoredIds.size
-        ? `Restored ${restoredIds.size} of ${results.length}; ${failures.length} could not be restored.`
-        : `None of the ${results.length} applications could be restored.`
-      notify(`${summary} ${getArchiveErrorMessage(failures[0].error)}`, null, true)
+    if (restoredIds.size === 0) {
+      const summary = selectedApps.length === 1 ? 'Application could not be restored.' : 'No applications could be restored.'
+      notify(`${summary} ${getArchiveErrorMessage(failures[0]?.error)}`, null, true)
+      return
     }
+
+    const restored = results.reduce<{ app: Application; restoreToken: string }[]>((successful, result) => {
+      if (result.error === null && result.restoreToken !== null) {
+        successful.push({ app: result.app, restoreToken: result.restoreToken })
+      }
+      return successful
+    }, [])
+    const message = failures.length > 0
+      ? `Restored ${restoredIds.size} of ${selectedApps.length}; ${failures.length} could not be restored.`
+      : restoreAll
+        ? `All ${restoredIds.size} applications restored`
+        : restoredIds.size === 1
+          ? 'Application restored'
+          : `${restoredIds.size} applications restored`
+    notify(message, null, failures.length > 0, async () => {
+      const undoResults = await Promise.all(restored.map(async ({ app, restoreToken }) => {
+        if (!beginArchiveWrite(app.id)) return { error: new Error('This application is already being updated.') }
+        try {
+          await archiveApplication(app.id, restoreToken)
+          return { error: null }
+        } catch (error) {
+          return { error }
+        } finally {
+          finishArchiveWrite(app.id)
+        }
+      }))
+      const undoneCount = undoResults.filter((result) => result.error === null).length
+      const undoFailures = undoResults.filter((result) => result.error)
+      if (undoFailures.length > 0) {
+        throw new Error(`${undoneCount} of ${restored.length} restorations were undone; ${undoFailures.length} could not be undone because the applications changed.`)
+      }
+      return `${undoneCount} restoration${undoneCount === 1 ? '' : 's'} undone`
+    })
   }
 
-  const permanentlyDeleteArchivedApp = async (id: string) => {
-    const app = archivedApplications.find((item) => item.id === id)
-    if (!app || !beginArchiveWrite(id)) throw new Error('This application is no longer available in the archive.')
+  const permanentlyDeleteArchivedApps = async (ids: string[]) => {
+    const uniqueIds = Array.from(new Set(ids))
+    const apps = uniqueIds.map((id) => archivedApplications.find((item) => item.id === id))
+    if (uniqueIds.length === 0 || apps.some((app) => !app)) {
+      throw new Error('One or more applications are no longer available in the archive. Refresh and try again.')
+    }
+    const startedIds: string[] = []
+    for (const id of uniqueIds) {
+      if (!beginArchiveWrite(id)) {
+        startedIds.forEach(finishArchiveWrite)
+        throw new Error('One or more applications are already being updated. Try again.')
+      }
+      startedIds.push(id)
+    }
     try {
-      await deleteArchivedApplication(id)
-      setArchiveSelection((selection) => selection.filter((selectedId) => selectedId !== id))
-      notify(`${app.company} permanently deleted`)
+      await deleteArchivedApplications(uniqueIds)
+      setArchiveSelection((selection) => selection.filter((selectedId) => !uniqueIds.includes(selectedId)))
+      notify(uniqueIds.length === 1 ? 'Application permanently deleted' : `${uniqueIds.length} applications permanently deleted`)
     } finally {
-      finishArchiveWrite(id)
+      startedIds.forEach(finishArchiveWrite)
     }
   }
 
@@ -435,7 +485,7 @@ function AuthenticatedApp({ user }: { user: User }) {
             setSelection={setArchiveSelection}
             onRestore={restoreApp}
             onRestoreMany={restoreMany}
-            onDelete={permanentlyDeleteArchivedApp}
+            onDeleteMany={permanentlyDeleteArchivedApps}
             pendingIds={pendingArchiveIds}
             timeZone={timeZone}
           />
@@ -1078,19 +1128,57 @@ function QuickAdd({ status, setStatus, onClose, onManual, onSave }: { status: 'i
   </section></div>
 }
 
-function Archive({ items, selection, setSelection, onRestore, onRestoreMany, onDelete, pendingIds, timeZone }: { items: Application[]; selection: string[]; setSelection: (ids: string[]) => void; onRestore: (id: string) => Promise<void>; onRestoreMany: (ids: string[]) => Promise<void>; onDelete: (id: string) => Promise<void>; pendingIds: Set<string>; timeZone: string }) {
+function Archive({ items, selection, setSelection, onRestore, onRestoreMany, onDeleteMany, pendingIds, timeZone }: { items: Application[]; selection: string[]; setSelection: Dispatch<SetStateAction<string[]>>; onRestore: (id: string) => Promise<void>; onRestoreMany: (ids: string[], restoreAll?: boolean) => Promise<void>; onDeleteMany: (ids: string[]) => Promise<void>; pendingIds: Set<string>; timeZone: string }) {
   const [query, setQuery] = useState('')
-  const [deleteTarget, setDeleteTarget] = useState<Application | null>(null)
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[]>([])
   const [isDeleting, setIsDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
-  const visible = items.filter((item) => `${item.company} ${item.role}`.toLowerCase().includes(query.toLowerCase()))
+  const deleteTrigger = useRef<HTMLButtonElement | null>(null)
+  const visible = useMemo(
+    () => items.filter((item) => `${item.company} ${item.role}`.toLowerCase().includes(query.toLowerCase())),
+    [items, query],
+  )
+  const visibleIds = useMemo(() => visible.map((item) => item.id), [visible])
+  const visibleIdSet = useMemo(() => new Set(visibleIds), [visibleIds])
+  const visibleSelection = useMemo(() => selection.filter((id) => visibleIdSet.has(id)), [selection, visibleIdSet])
+  const selectAllState = getVisibleArchiveSelectionState(visibleSelection, visibleIds)
+  const selectAllRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    setSelection((current) => reconcileArchiveSelection(current, visibleIds))
+  }, [setSelection, visibleIds])
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = selectAllState.indeterminate
+  }, [selectAllState.indeterminate])
+
+  const closeDeleteDialog = () => {
+    if (isDeleting) return
+    setDeleteTargetIds([])
+    window.setTimeout(() => {
+      if (deleteTrigger.current?.isConnected) deleteTrigger.current.focus()
+      else document.querySelector<HTMLInputElement>('.archive-tools .search-field input')?.focus()
+    }, 0)
+  }
+  const openDeleteDialog = (ids: string[], trigger: HTMLButtonElement) => {
+    const visibleItems = new Set(visibleIds)
+    const targets = Array.from(new Set(ids)).filter((id) =>
+      visibleItems.has(id) && items.some((item) => item.id === id))
+    if (targets.length === 0) return
+    deleteTrigger.current = trigger
+    setDeleteTargetIds(targets)
+    setDeleteError('')
+  }
   const confirmDelete = async () => {
-    if (!deleteTarget || isDeleting) return
+    if (deleteTargetIds.length === 0 || isDeleting) return
     setIsDeleting(true)
     setDeleteError('')
     try {
-      await onDelete(deleteTarget.id)
-      setDeleteTarget(null)
+      await onDeleteMany(deleteTargetIds)
+      setDeleteTargetIds([])
+      window.setTimeout(() => {
+        if (deleteTrigger.current?.isConnected) deleteTrigger.current.focus()
+        else document.querySelector<HTMLInputElement>('.archive-tools .search-field input')?.focus()
+      }, 0)
     } catch (error) {
       setDeleteError(getArchiveErrorMessage(error))
     } finally {
@@ -1098,24 +1186,24 @@ function Archive({ items, selection, setSelection, onRestore, onRestoreMany, onD
     }
   }
 
-  return <div className="content-page"><div className="page-header archive-header"><div><div className="header-kicker">WORKSPACE</div><h1>Archive</h1><p>Archived applications are saved here until you restore or permanently delete them.</p></div>{items.length > 0 && <button className="secondary-button" disabled={pendingIds.size > 0} onClick={() => {
-      if (window.confirm(`Return ${items.length} application${items.length === 1 ? '' : 's'} to the Board?`)) void onRestoreMany(items.map((item) => item.id))
-    }}>Return all to Board</button>}</div>
-    <section className="archive-panel"><div className="archive-tools"><div className="search-field"><Icon name="search" /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search archive..." /></div>{selection.length > 0 && <div className="bulk-actions"><span>{selection.length} selected</span><button disabled={pendingIds.size > 0} onClick={() => void onRestoreMany(selection)}>Restore</button><button disabled={pendingIds.size > 0} onClick={() => void onRestoreMany(selection)}>Return to Board</button></div>}</div>
+  return <div className="content-page"><div className="page-header archive-header"><div><div className="header-kicker">WORKSPACE</div><h1>Archive</h1><p>Archived applications are saved here until you restore or permanently delete them.</p></div><button className="secondary-button" disabled={items.length === 0 || pendingIds.size > 0} onClick={() => {
+    if (window.confirm(`Restore all ${items.length} archived applications?`)) void onRestoreMany(items.map((item) => item.id), true)
+  }}>Restore all</button></div>
+    <section className="archive-panel"><div className="archive-tools"><div className="search-field"><Icon name="search" /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search archive..." /></div>{visibleSelection.length > 0 && <div className="bulk-actions"><span>{visibleSelection.length} selected</span><button className="archive-action restore" disabled={pendingIds.size > 0} onClick={() => void onRestoreMany(visibleSelection)}><Icon name="restore" size={15} />Restore selected</button><button className="archive-action delete" disabled={pendingIds.size > 0} onClick={(event) => openDeleteDialog(visibleSelection, event.currentTarget)}><Icon name="trash" size={15} />Delete selected</button></div>}</div>
       {visible.length === 0 ? <div className="archive-empty"><span><Icon name="archive" size={28} /></span><h2>{items.length === 0 ? 'Your archive is empty' : 'No matches found'}</h2><p>{items.length === 0 ? 'Archived applications will appear here. You can restore them anytime.' : 'Try a different company or position title.'}</p></div> :
-      <div className="archive-table"><div className="archive-row archive-table-head"><label><input type="checkbox" checked={visible.length > 0 && visible.every((item) => selection.includes(item.id))} onChange={(e) => setSelection(e.target.checked ? [...new Set([...selection, ...visible.map((item) => item.id)])] : selection.filter((id) => !visible.some((item) => item.id === id)))} /><span /></label><span>APPLICATION</span><span>PREVIOUS STAGE</span><span>ARCHIVED</span><span /></div>{visible.map((app) => <div className="archive-row" key={app.id}><label><input type="checkbox" disabled={pendingIds.has(app.id)} checked={selection.includes(app.id)} onChange={(e) => setSelection(e.target.checked ? [...selection, app.id] : selection.filter((id) => id !== app.id))} /><span /></label><div className="archived-company"><span className={`company-logo ${app.tone}`}>{app.logo}</span><div><b>{app.company}</b><small>{app.role}</small></div></div><span><i className="stage-pill">{app.stage}</i></span><span className="archive-date">{app.archivedAt ? formatTimestamp(app.archivedAt, timeZone) : 'Unknown date'}</span><div className="row-actions"><button disabled={pendingIds.has(app.id)} onClick={() => void onRestore(app.id)}>Restore</button><button className="icon-button danger-text" disabled={pendingIds.has(app.id)} aria-label={`Permanently delete ${app.company}`} onClick={() => { setDeleteTarget(app); setDeleteError('') }}><Icon name="trash" /></button></div></div>)}</div>}
+      <div className="archive-table"><div className="archive-row archive-table-head"><label><input ref={selectAllRef} type="checkbox" aria-label="Select all visible applications" checked={selectAllState.checked} onChange={(event) => setSelection((current) => toggleVisibleArchiveSelection(current, visibleIds, event.target.checked))} /><span /></label><span>APPLICATION</span><span>PREVIOUS STAGE</span><span>ARCHIVED</span><span /></div>{visible.map((app) => <div className="archive-row" key={app.id}><label><input type="checkbox" aria-label={`Select ${app.company}`} disabled={pendingIds.has(app.id)} checked={visibleSelection.includes(app.id)} onChange={(event) => setSelection((current) => event.target.checked ? [...new Set([...current, app.id])] : current.filter((id) => id !== app.id))} /><span /></label><div className="archived-company"><span className={`company-logo ${app.tone}`}>{app.logo}</span><div><b>{app.company}</b><small>{app.role}</small></div></div><span><i className="stage-pill">{app.stage}</i></span><span className="archive-date">{app.archivedAt ? formatTimestamp(app.archivedAt, timeZone) : 'Unknown date'}</span><div className="row-actions"><button className="archive-action restore" disabled={pendingIds.has(app.id)} aria-label={`Restore ${app.company}`} title={`Restore ${app.company}`} onClick={() => void onRestore(app.id)}><Icon name="restore" size={15} /><span className="archive-action-label">Restore</span></button><button className="archive-action delete" disabled={pendingIds.has(app.id)} aria-label={`Permanently delete ${app.company}`} title={`Permanently delete ${app.company}`} onClick={(event) => openDeleteDialog([app.id], event.currentTarget)}><Icon name="trash" size={15} /><span className="archive-action-label">Delete</span></button></div></div>)}</div>}
     </section>
-    {deleteTarget && <ArchiveDeleteDialog
-      company={deleteTarget.company}
+    {deleteTargetIds.length > 0 && <ArchiveDeleteDialog
+      count={deleteTargetIds.length}
       isDeleting={isDeleting}
       error={deleteError}
-      onClose={() => { if (!isDeleting) setDeleteTarget(null) }}
+      onClose={closeDeleteDialog}
       onConfirm={() => void confirmDelete()}
     />}
   </div>
 }
 
-function ArchiveDeleteDialog({ company, isDeleting, error, onClose, onConfirm }: { company: string; isDeleting: boolean; error: string; onClose: () => void; onConfirm: () => void }) {
+function ArchiveDeleteDialog({ count, isDeleting, error, onClose, onConfirm }: { count: number; isDeleting: boolean; error: string; onClose: () => void; onConfirm: () => void }) {
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isDeleting) onClose()
@@ -1126,9 +1214,9 @@ function ArchiveDeleteDialog({ company, isDeleting, error, onClose, onConfirm }:
 
   return <div className="modal-backdrop center" onMouseDown={(event) => { if (!isDeleting) onClose(); event.stopPropagation() }}>
     <section className="dialog confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="archive-delete-title" onMouseDown={(event) => event.stopPropagation()}>
-      <div className="dialog-header"><div><h2 id="archive-delete-title">Permanently delete this application?</h2><p>{company}, including its notes and hiring-stage history, will be permanently deleted. This action cannot be undone.</p></div><button className="icon-button" disabled={isDeleting} onClick={onClose} aria-label="Cancel permanent deletion"><Icon name="close" /></button></div>
+      <div className="dialog-header"><div><h2 id="archive-delete-title">Delete {count === 1 ? 'application?' : `${count} applications?`}</h2><p>{count === 1 ? 'This application and all associated notes and hiring-stage history will be permanently deleted.' : `These ${count} applications and all associated notes and hiring-stage history will be permanently deleted.`} This action cannot be undone.</p></div><button className="icon-button" disabled={isDeleting} onClick={onClose} aria-label="Cancel permanent deletion"><Icon name="close" /></button></div>
       {error && <p className="form-error" role="alert">{error}</p>}
-      <div className="dialog-footer"><button className="secondary-button" disabled={isDeleting} onClick={onClose}>Cancel</button><button className="danger-button" disabled={isDeleting} onClick={onConfirm}>{isDeleting ? 'Deleting…' : 'Permanently delete'}</button></div>
+      <div className="dialog-footer"><button className="secondary-button" autoFocus disabled={isDeleting} onClick={onClose}>Cancel</button><button className="danger-button" disabled={isDeleting} onClick={onConfirm}>{isDeleting ? 'Deleting…' : 'Delete permanently'}</button></div>
     </section>
   </div>
 }

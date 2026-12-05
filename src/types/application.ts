@@ -16,6 +16,7 @@ export type IconName =
   | 'menu'
   | 'note'
   | 'plus'
+  | 'restore'
   | 'search'
   | 'settings'
   | 'sparkle'

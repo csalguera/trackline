@@ -1,10 +1,6 @@
 import { getStageId } from '../data/prototype'
 import type { Application, StageHistoryEntry } from '../types/application'
 
-export function getUserStorageKey(uid: string, key: 'goals' | 'time-zone') {
-  return `trackline:${uid}:${key}`
-}
-
 export function getNotes(app: Application) {
   return app.noteEntries || []
 }

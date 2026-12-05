@@ -125,6 +125,45 @@ service cloud.firestore {
         && validArchiveState(data);
     }
 
+    function validUserPreferences(data) {
+      return data.keys().hasOnly([
+          'goalsEnabled', 'dailyApplicationGoal', 'timeZoneMode', 'timeZone',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'goalsEnabled', 'dailyApplicationGoal', 'timeZoneMode', 'timeZone',
+          'createdAt', 'updatedAt'
+        ])
+        && data.goalsEnabled is bool
+        && data.dailyApplicationGoal is int
+        && data.dailyApplicationGoal >= 1
+        && data.dailyApplicationGoal <= 20
+        && data.timeZoneMode in ['automatic', 'manual']
+        && (
+          (data.timeZoneMode == 'automatic' && data.timeZone == null)
+          || (
+            data.timeZoneMode == 'manual'
+            && data.timeZone is string
+            && data.timeZone.size() > 0
+            && data.timeZone.size() <= 100
+          )
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{uid}/settings/preferences {
+      allow read: if ownsUserData(uid);
+      allow create: if ownsUserData(uid)
+        && validUserPreferences(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if ownsUserData(uid)
+        && validUserPreferences(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+    }
+
     match /users/{uid}/applications/{applicationId} {
       allow read: if ownsUserData(uid);
       allow create: if ownsUserData(uid)

@@ -5,6 +5,7 @@ import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebas
 
 const projectId = 'demo-trackline'
 const applicationPath = (uid, id = 'application-1') => `users/${uid}/applications/${id}`
+const settingsPath = (uid, id = 'preferences') => `users/${uid}/settings/${id}`
 const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8')
 const cases = []
 
@@ -46,6 +47,18 @@ function applicationData(overrides = {}) {
   }
 }
 
+function userSettingsData(overrides = {}) {
+  return {
+    goalsEnabled: false,
+    dailyApplicationGoal: 3,
+    timeZoneMode: 'automatic',
+    timeZone: null,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  }
+}
+
 function assertArchived(application) {
   if (application.isArchived !== true || !(application.archivedAt instanceof Timestamp)
     || typeof application.archiveToken !== 'string') {
@@ -59,6 +72,143 @@ test('authenticated users can create and read applications in their own collecti
 
   await assertSucceeds(setDoc(application, applicationData()))
   await assertSucceeds(getDoc(application))
+})
+
+test('owners can create, read, and update preferences without changing creation time', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const preferences = doc(alice, settingsPath('alice'))
+  await assertSucceeds(setDoc(preferences, userSettingsData()))
+  const created = (await getDoc(preferences)).data()
+
+  await assertSucceeds(updateDoc(preferences, {
+    goalsEnabled: true,
+    dailyApplicationGoal: 5,
+    updatedAt: serverTimestamp(),
+  }))
+  const updated = (await getDoc(preferences)).data()
+  if (!updated.createdAt.isEqual(created.createdAt)
+    || updated.goalsEnabled !== true || updated.dailyApplicationGoal !== 5
+    || updated.timeZoneMode !== 'automatic' || updated.timeZone !== null) {
+    throw new Error('Updating goals changed unrelated preference values.')
+  }
+  await assertSucceeds(updateDoc(preferences, {
+    goalsEnabled: false,
+    updatedAt: serverTimestamp(),
+  }))
+  const disabled = (await getDoc(preferences)).data()
+  if (disabled.goalsEnabled !== false || disabled.dailyApplicationGoal !== 5) {
+    throw new Error('Disabling goals reset the configured daily target.')
+  }
+
+  await assertSucceeds(updateDoc(preferences, {
+    timeZoneMode: 'manual',
+    timeZone: 'America/Indiana/Indianapolis',
+    updatedAt: serverTimestamp(),
+  }))
+  const timezoneUpdated = (await getDoc(preferences)).data()
+  if (timezoneUpdated.timeZoneMode !== 'manual'
+    || timezoneUpdated.timeZone !== 'America/Indiana/Indianapolis'
+    || !timezoneUpdated.createdAt.isEqual(created.createdAt)) {
+    throw new Error('The manual time zone preference was not saved atomically.')
+  }
+  await assertFails(deleteDoc(preferences))
+  await assertFails(setDoc(doc(alice, settingsPath('alice', 'other')), userSettingsData()))
+})
+
+test('preferences are isolated to the authenticated owner', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const preferences = doc(alice, settingsPath('alice'))
+  await assertSucceeds(setDoc(preferences, userSettingsData()))
+
+  const unauthenticated = testEnvironment.unauthenticatedContext().firestore()
+  await assertFails(getDoc(doc(unauthenticated, settingsPath('alice'))))
+  await assertFails(setDoc(doc(unauthenticated, settingsPath('alice')), userSettingsData()))
+
+  const bob = testEnvironment.authenticatedContext('bob').firestore()
+  await assertFails(getDoc(doc(bob, settingsPath('alice'))))
+  await assertFails(updateDoc(doc(bob, settingsPath('alice')), {
+    goalsEnabled: true,
+    updatedAt: serverTimestamp(),
+  }))
+})
+
+test('preference rules reject invalid values, unsupported fields, and client timestamps', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const preferences = doc(alice, settingsPath('alice'))
+
+  await assertFails(setDoc(preferences, userSettingsData({ goalsEnabled: 'yes' })))
+  await assertFails(setDoc(preferences, userSettingsData({ dailyApplicationGoal: 0 })))
+  await assertFails(setDoc(preferences, userSettingsData({ dailyApplicationGoal: 21 })))
+  await assertFails(setDoc(preferences, userSettingsData({ dailyApplicationGoal: 2.5 })))
+  await assertFails(setDoc(preferences, userSettingsData({ unsupported: true })))
+  await assertFails(setDoc(preferences, userSettingsData({
+    timeZoneMode: 'automatic',
+    timeZone: 'America/Chicago',
+  })))
+  await assertFails(setDoc(preferences, userSettingsData({
+    timeZoneMode: 'manual',
+    timeZone: null,
+  })))
+  await assertFails(setDoc(preferences, userSettingsData({ timeZoneMode: 'fixed-offset' })))
+  await assertFails(setDoc(preferences, userSettingsData({
+    timeZoneMode: 'manual',
+    timeZone: 'x'.repeat(101),
+  })))
+  await assertFails(setDoc(preferences, userSettingsData({ createdAt: Timestamp.fromMillis(0) })))
+
+  await assertSucceeds(setDoc(preferences, userSettingsData()))
+  await assertFails(updateDoc(preferences, {
+    createdAt: Timestamp.now(),
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(preferences, {
+    dailyApplicationGoal: 0,
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(preferences, {
+    updatedAt: Timestamp.fromMillis(0),
+  }))
+})
+
+test('settings initialization is concurrency-safe and does not replace saved preferences', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const preferences = doc(alice, settingsPath('alice'))
+  const initializeIfMissing = () => runTransaction(alice, async (transaction) => {
+    const snapshot = await transaction.get(preferences)
+    if (snapshot.exists()) return false
+    transaction.set(preferences, userSettingsData())
+    return true
+  })
+
+  const initialized = await Promise.all([initializeIfMissing(), initializeIfMissing()])
+  if (initialized.filter(Boolean).length !== 1) {
+    throw new Error('Concurrent initialization created preferences more than once.')
+  }
+  const defaults = (await getDoc(preferences)).data()
+  if (defaults.goalsEnabled !== false || defaults.dailyApplicationGoal !== 3
+    || defaults.timeZoneMode !== 'automatic' || defaults.timeZone !== null) {
+    throw new Error('The initialized preferences did not use the established defaults.')
+  }
+
+  const bob = testEnvironment.authenticatedContext('bob').firestore()
+  const savedPreferences = doc(bob, settingsPath('bob'))
+  await assertSucceeds(setDoc(savedPreferences, userSettingsData({
+    goalsEnabled: true,
+    dailyApplicationGoal: 7,
+    timeZoneMode: 'manual',
+    timeZone: 'America/Chicago',
+  })))
+  const savedCreationTime = (await getDoc(savedPreferences)).data().createdAt
+  await runTransaction(bob, async (transaction) => {
+    const snapshot = await transaction.get(savedPreferences)
+    if (!snapshot.exists()) transaction.set(savedPreferences, userSettingsData())
+  })
+  const preserved = (await getDoc(savedPreferences)).data()
+  if (preserved.goalsEnabled !== true || preserved.dailyApplicationGoal !== 7
+    || preserved.timeZoneMode !== 'manual' || preserved.timeZone !== 'America/Chicago'
+    || !preserved.createdAt.isEqual(savedCreationTime)) {
+    throw new Error('Initialization overwrote existing user preferences.')
+  }
 })
 
 test('unauthenticated users cannot read or create application documents', async (testEnvironment) => {

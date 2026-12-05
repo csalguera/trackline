@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "test:undo-action": "node --test tests/undoActionState.test.mjs",
+    "test:user-settings": "node --test tests/userSettings.test.mjs",
     "test:rules": "node tests/firestore.rules.test.mjs",
     "preview": "vite preview"
   },

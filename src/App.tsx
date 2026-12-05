@@ -6,12 +6,16 @@ import { useDismissibleMenu } from './hooks/useDismissibleMenu'
 import { useSingleColumnBoard } from './hooks/useSingleColumnBoard'
 import { useAuth } from './hooks/useAuth'
 import { useApplications } from './hooks/useApplications'
+import { useUserSettings } from './hooks/useUserSettings'
 import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } from './types/application'
+import type { UserPreferencesSnapshot, UserPreferencesUpdate } from './types/userSettings'
 import type { User } from 'firebase/auth'
 import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
-import { getNotes, getStageHistory, getUserStorageKey } from './utils/applications'
+import { getNotes, getStageHistory } from './utils/applications'
+import { DEFAULT_USER_PREFERENCES, isValidDailyApplicationGoal, isValidIanaTimeZone } from './utils/userSettings.mjs'
 import { createUndoActionStateUpdater, type UndoAction } from './utils/undoActionState.mjs'
 import { getApplicationErrorMessage, getArchiveErrorMessage, getNoteErrorMessage } from './services/applicationService'
+import { getUserSettingsErrorMessage } from './services/userSettingsService'
 
 function Logo() {
   return <div className="brand-mark"><span /><span /><span /></div>
@@ -29,6 +33,7 @@ function App() {
 function AuthenticatedApp({ user }: { user: User }) {
   const { error: authError, signOut } = useAuth()
   const applicationStore = useApplications(user.uid)
+  const userSettingsStore = useUserSettings(user.uid)
   const {
     applications,
     isLoading: isApplicationsLoading,
@@ -64,27 +69,12 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [backwardMove, setBackwardMove] = useState<{ app: Application; destination: string; nextHistory: StageHistoryEntry[]; removed: StageHistoryEntry[] } | null>(null)
   const [stageRemoval, setStageRemoval] = useState<{ app: Application; entry: StageHistoryEntry } | null>(null)
   const [mobileNav, setMobileNav] = useState(false)
-  const [goalsEnabled, setGoalsEnabled] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem(getUserStorageKey(user.uid, 'goals')) || 'null')?.enabled ?? false
-    } catch {
-      return false
-    }
-  })
-  const [goalTarget, setGoalTarget] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem(getUserStorageKey(user.uid, 'goals')) || 'null')?.target ?? 3
-    } catch {
-      return 3
-    }
-  })
-  const [timeZone, setTimeZone] = useState(() => {
-    try {
-      return localStorage.getItem(getUserStorageKey(user.uid, 'time-zone')) || detectBrowserTimeZone()
-    } catch {
-      return detectBrowserTimeZone()
-    }
-  })
+  const preferences = userSettingsStore.preferences
+  const goalsEnabled = preferences?.goalsEnabled ?? DEFAULT_USER_PREFERENCES.goalsEnabled
+  const goalTarget = preferences?.dailyApplicationGoal ?? DEFAULT_USER_PREFERENCES.dailyApplicationGoal
+  const timeZoneMode = preferences?.timeZoneMode ?? DEFAULT_USER_PREFERENCES.timeZoneMode
+  const manualTimeZone = preferences?.timeZone ?? null
+  const timeZone = timeZoneMode === 'manual' && manualTimeZone ? manualTimeZone : detectBrowserTimeZone()
   const [addStage, setAddStage] = useState('Interested')
   const [archiveSelection, setArchiveSelection] = useState<string[]>([])
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
@@ -110,22 +100,6 @@ function AuthenticatedApp({ user }: { user: User }) {
   }), [activeApplications, query, filterStage])
   const availableStages = useMemo(() => Array.from(new Set([...stages, ...activeApplications.map((app) => app.stage)])), [activeApplications])
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(getUserStorageKey(user.uid, 'goals'), JSON.stringify({ enabled: goalsEnabled, target: goalTarget }))
-    } catch {
-      // Keep the in-memory prototype functional when browser storage is unavailable.
-    }
-  }, [user.uid, goalsEnabled, goalTarget])
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(getUserStorageKey(user.uid, 'time-zone'), timeZone)
-    } catch {
-      // Keep the detected time zone for the current session when storage is unavailable.
-    }
-  }, [user.uid, timeZone])
-
   const dismissToast = () => {
     if (toastTimer.current !== null) {
       window.clearTimeout(toastTimer.current)
@@ -150,6 +124,16 @@ function AuthenticatedApp({ user }: { user: User }) {
       setUndoAction(null)
     }, 3500)
     toastTimer.current = timer
+  }
+
+  const saveUserPreferences = async (update: UserPreferencesUpdate): Promise<boolean> => {
+    try {
+      await userSettingsStore.save(update)
+      return true
+    } catch (error) {
+      notify(getUserSettingsErrorMessage(error), null, true)
+      return false
+    }
   }
 
   const openDetails = (app: Application) => {
@@ -457,19 +441,20 @@ function AuthenticatedApp({ user }: { user: User }) {
           />
         )}
         {page === 'settings' && (
-          <Settings
-            user={user}
-            applications={activeApplications}
-            goalsEnabled={goalsEnabled}
-            goalTarget={goalTarget}
-            timeZone={timeZone}
-            onSaveGoals={(enabled, target) => {
-              setGoalsEnabled(enabled)
-              setGoalTarget(target)
-            }}
-            onSaveTimeZone={setTimeZone}
-            notify={notify}
-          />
+          userSettingsStore.error
+            ? <SettingsLoadError message={getUserSettingsErrorMessage(userSettingsStore.error)} onRetry={userSettingsStore.retry} />
+            : userSettingsStore.loading || !preferences
+              ? <LoadingScreen />
+              : <Settings
+                key={userSettingsStore.revision}
+                user={user}
+                applications={activeApplications}
+                preferences={preferences}
+                effectiveTimeZone={timeZone}
+                saving={userSettingsStore.saving}
+                onSave={saveUserPreferences}
+                notify={(message) => notify(message)}
+              />
         )}
         </>}
       </main>
@@ -533,6 +518,15 @@ function ApplicationsError({ message, onRetry }: { message: string; onRetry: () 
   return <div className="application-load-error" role="alert">
     <span><Icon name="inbox" size={24} /></span>
     <h2>Applications could not be loaded</h2>
+    <p>{message}</p>
+    <button className="primary-button" onClick={onRetry}>Retry</button>
+  </div>
+}
+
+function SettingsLoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <div className="application-load-error" role="alert">
+    <span><Icon name="settings" size={24} /></span>
+    <h2>Preferences could not be loaded</h2>
     <p>{message}</p>
     <button className="primary-button" onClick={onRetry}>Retry</button>
   </div>
@@ -1139,29 +1133,129 @@ function ArchiveDeleteDialog({ company, isDeleting, error, onClose, onConfirm }:
   </div>
 }
 
-function Settings({ user, applications, goalsEnabled, goalTarget, timeZone, onSaveGoals, onSaveTimeZone, notify }: { user: User; applications: Application[]; goalsEnabled: boolean; goalTarget: number; timeZone: string; onSaveGoals: (enabled: boolean, target: number) => void; onSaveTimeZone: (timeZone: string) => void; notify: (message: string) => void }) {
+function Settings({ user, applications, preferences, effectiveTimeZone, saving, onSave, notify }: {
+  user: User
+  applications: Application[]
+  preferences: UserPreferencesSnapshot
+  effectiveTimeZone: string
+  saving: boolean
+  onSave: (update: UserPreferencesUpdate) => Promise<boolean>
+  notify: (message: string) => void
+}) {
   const [connected, setConnected] = useState(false)
   const [dark, setDark] = useState(false)
-  const [draftGoalsEnabled, setDraftGoalsEnabled] = useState(goalsEnabled)
-  const [draftGoalTarget, setDraftGoalTarget] = useState(goalTarget)
-  const [draftTimeZone, setDraftTimeZone] = useState(timeZone)
-  const timeZoneOptions = Array.from(new Set([timeZone, detectBrowserTimeZone(), ...commonTimeZones]))
-  const saveSettings = () => {
-    onSaveGoals(draftGoalsEnabled, draftGoalTarget)
-    onSaveTimeZone(draftTimeZone)
+  const [draftGoalsEnabled, setDraftGoalsEnabled] = useState(preferences.goalsEnabled)
+  const [draftGoalTarget, setDraftGoalTarget] = useState(String(preferences.dailyApplicationGoal))
+  const [draftTimeZoneMode, setDraftTimeZoneMode] = useState(preferences.timeZoneMode)
+  const [draftTimeZone, setDraftTimeZone] = useState(preferences.timeZone || detectBrowserTimeZone())
+  const [saveError, setSaveError] = useState('')
+  const timeZoneOptions = Array.from(new Set([draftTimeZone, detectBrowserTimeZone(), ...commonTimeZones]))
+
+  const saveSettings = async () => {
+    setSaveError('')
+    const dailyGoal = Number(draftGoalTarget)
+    const dailyGoalIsValid = isValidDailyApplicationGoal(dailyGoal)
+    if (draftGoalsEnabled && !dailyGoalIsValid) {
+      setSaveError('Enter a whole number between 1 and 20.')
+      return
+    }
+    if (draftTimeZoneMode === 'manual' && !isValidIanaTimeZone(draftTimeZone)) {
+      setSaveError('Choose a valid IANA time zone.')
+      return
+    }
+
+    const update: UserPreferencesUpdate = {}
+    if (draftGoalsEnabled !== preferences.goalsEnabled) update.goalsEnabled = draftGoalsEnabled
+    if (dailyGoalIsValid && dailyGoal !== preferences.dailyApplicationGoal) {
+      update.dailyApplicationGoal = dailyGoal
+    }
+    const timeZone = draftTimeZoneMode === 'manual' ? draftTimeZone : null
+    if (draftTimeZoneMode !== preferences.timeZoneMode || timeZone !== preferences.timeZone) {
+      update.timeZoneMode = draftTimeZoneMode
+      update.timeZone = timeZone
+    }
+
+    if (!await onSave(update)) {
+      setSaveError('Changes were not saved. Review the error notification and try again.')
+      return
+    }
+    if (!dailyGoalIsValid) setDraftGoalTarget(String(preferences.dailyApplicationGoal))
     notify('Settings saved')
   }
-  return <div className="content-page settings-page"><div className="page-header"><div><div className="header-kicker">ACCOUNT</div><h1>Settings</h1><p>Manage your preferences and connected services.</p></div><button className="primary-button" onClick={saveSettings}>Save changes</button></div>
-    <div className="settings-layout"><nav className="settings-nav"><a href="#profile" className="active"><Icon name="user" />Profile</a><a href="#calendar"><Icon name="calendar" />Calendar</a><a href="#goals"><Icon name="goal" />Daily goals</a><a href="#stages"><Icon name="board" />Hiring stages</a><a href="#appearance"><Icon name="settings" />Appearance</a></nav>
-      <div className="settings-content">
-        <section className="settings-card" id="profile"><div className="settings-card-title"><h2>Profile</h2><p>Your Google account details and regional preferences.</p></div><div className="profile-setting"><UserAvatar user={user} size="large-avatar" /><div><b>{getUserDisplayName(user)}</b><small>Profile photo from your Google account</small></div></div><div className="form-grid"><label>Display name<input value={getUserDisplayName(user)} readOnly /></label><label>Email address<input value={user.email || 'No email available'} readOnly /></label><label className="full">Time zone<select value={draftTimeZone} onChange={(event) => setDraftTimeZone(event.target.value)}>{timeZoneOptions.map((zone) => <option key={zone} value={zone}>{timeZoneLabel(zone)}{zone === detectBrowserTimeZone() ? ' (Local)' : ''}</option>)}</select></label></div></section>
-        <section className="settings-card" id="calendar"><div className="settings-card-title"><h2>Google Calendar</h2><p>Calendar integration is not configured in this prototype.</p></div><div className="connection-row"><span className="google-calendar-icon"><Icon name="calendar" /></span><div><b>{connected ? 'Calendar connection demo enabled' : 'Calendar not connected'}</b><small>This control does not connect or synchronize a Google Calendar.</small></div><button className={connected ? 'secondary-button' : 'primary-button'} onClick={() => setConnected(!connected)}>{connected ? 'Reset demo' : 'Demo control'}</button></div></section>
-        <section className="settings-card" id="goals" tabIndex={-1}><div className="setting-toggle-row"><div><h2>Daily application goal</h2><p>Set a gentle daily target. You can change or disable it anytime.</p></div><Toggle checked={draftGoalsEnabled} onChange={setDraftGoalsEnabled} /></div>{draftGoalsEnabled && <div className="goal-setting"><label>Daily target<input type="number" min="0" max="20" value={draftGoalTarget} onChange={(e) => setDraftGoalTarget(Math.max(0, Number(e.target.value)))} /></label><p>Set to 0 for no target while keeping goal insights visible.</p></div>}</section>
-        <section className="settings-card" id="stages"><div className="settings-card-title row"><div><h2>Hiring stages</h2><p>Drag to reorder stages or rename them to match your process.</p></div><button className="secondary-button"><Icon name="plus" />Add stage</button></div><div className="stage-settings">{stages.map((stage) => <div key={stage}><span className="drag-handle">⠿</span><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><b>{stage}</b><small>{applications.filter((app) => app.stage === stage).length} applications</small><button className="icon-button"><Icon name="dots" /></button></div>)}</div></section>
-        <section className="settings-card" id="appearance"><div className="setting-toggle-row"><div><h2>Dark mode</h2><p>Use a darker interface in low-light environments.</p></div><Toggle checked={dark} onChange={setDark} /></div><div className="appearance-note">Dark mode is shown as a prototype preference and will be available in a future update.</div></section>
+
+  return (
+    <div className="content-page settings-page">
+      <div className="page-header">
+        <div><div className="header-kicker">ACCOUNT</div><h1>Settings</h1><p>Manage your preferences and connected services.</p></div>
+        <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>{saving ? 'Saving…' : 'Save changes'}</button>
+      </div>
+      <div className="settings-layout">
+        <nav className="settings-nav">
+          <a href="#profile" className="active"><Icon name="user" />Profile</a>
+          <a href="#calendar"><Icon name="calendar" />Calendar</a>
+          <a href="#goals"><Icon name="goal" />Daily goals</a>
+          <a href="#stages"><Icon name="board" />Hiring stages</a>
+          <a href="#appearance"><Icon name="settings" />Appearance</a>
+        </nav>
+        <div className="settings-content">
+          {saveError && <p className="form-error" role="alert">{saveError}</p>}
+          <section className="settings-card" id="profile">
+            <div className="settings-card-title"><h2>Profile</h2><p>Your Google account details and regional preferences.</p></div>
+            <div className="profile-setting"><UserAvatar user={user} size="large-avatar" /><div><b>{getUserDisplayName(user)}</b><small>Profile photo from your Google account</small></div></div>
+            <div className="form-grid">
+              <label>Display name<input value={getUserDisplayName(user)} readOnly /></label>
+              <label>Email address<input value={user.email || 'No email available'} readOnly /></label>
+              <label className="full">Time zone mode
+                <select value={draftTimeZoneMode} onChange={(event) => {
+                  const mode = event.target.value
+                  if (mode === 'automatic' || mode === 'manual') setDraftTimeZoneMode(mode)
+                }}>
+                  <option value="automatic">Automatic (this device)</option>
+                  <option value="manual">Manual</option>
+                </select>
+              </label>
+              {draftTimeZoneMode === 'manual'
+                ? <label className="full">Time zone
+                  <select value={draftTimeZone} onChange={(event) => setDraftTimeZone(event.target.value)}>
+                    {timeZoneOptions.map((zone) => <option key={zone} value={zone}>{timeZoneLabel(zone)}{zone === detectBrowserTimeZone() ? ' (Local)' : ''}</option>)}
+                  </select>
+                </label>
+                : <label className="full">Current device time zone<input value={`${timeZoneLabel(effectiveTimeZone)} (automatic)`} readOnly /></label>}
+            </div>
+          </section>
+          <section className="settings-card" id="calendar">
+            <div className="settings-card-title"><h2>Google Calendar</h2><p>Calendar integration is not configured in this prototype.</p></div>
+            <div className="connection-row">
+              <span className="google-calendar-icon"><Icon name="calendar" /></span>
+              <div><b>{connected ? 'Calendar connection demo enabled' : 'Calendar not connected'}</b><small>This control does not connect or synchronize a Google Calendar.</small></div>
+              <button className={connected ? 'secondary-button' : 'primary-button'} onClick={() => setConnected(!connected)}>{connected ? 'Reset demo' : 'Demo control'}</button>
+            </div>
+          </section>
+          <section className="settings-card" id="goals" tabIndex={-1}>
+            <div className="setting-toggle-row">
+              <div><h2>Daily application goal</h2><p>Set a gentle daily target. You can change or disable it anytime.</p></div>
+              <Toggle checked={draftGoalsEnabled} onChange={setDraftGoalsEnabled} />
+            </div>
+            {draftGoalsEnabled && <div className="goal-setting">
+              <label>Daily target<input type="number" min="1" max="20" step="1" value={draftGoalTarget} onChange={(event) => setDraftGoalTarget(event.target.value)} /></label>
+              <p>Choose a whole number from 1 to 20. Disable goals to hide the widget.</p>
+            </div>}
+          </section>
+          <section className="settings-card" id="stages">
+            <div className="settings-card-title row">
+              <div><h2>Hiring stages</h2><p>Drag to reorder stages or rename them to match your process.</p></div>
+              <button className="secondary-button"><Icon name="plus" />Add stage</button>
+            </div>
+            <div className="stage-settings">{stages.map((stage) => <div key={stage}><span className="drag-handle">⠿</span><span className={`stage-dot ${stage.toLowerCase().replace(' ', '-')}`} /><b>{stage}</b><small>{applications.filter((app) => app.stage === stage).length} applications</small><button className="icon-button"><Icon name="dots" /></button></div>)}</div>
+          </section>
+          <section className="settings-card" id="appearance">
+            <div className="setting-toggle-row"><div><h2>Dark mode</h2><p>Use a darker interface in low-light environments.</p></div><Toggle checked={dark} onChange={setDark} /></div>
+            <div className="appearance-note">Dark mode is shown as a prototype preference and will be available in a future update.</div>
+          </section>
+        </div>
       </div>
     </div>
-  </div>
+  )
 }
 
 function Toggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {

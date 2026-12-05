@@ -13,11 +13,23 @@ import { useAuth } from './hooks/useAuth'
 import { useApplications } from './hooks/useApplications'
 import { useUserSettings } from './hooks/useUserSettings'
 import { useCurrentCalendarDate } from './hooks/useCurrentCalendarDate'
+import {
+  type ApplicationEventFeedItem,
+  useUpcomingApplicationEvents,
+  type UpcomingApplicationEventFeed,
+} from './hooks/useUpcomingApplicationEvents'
 import type { Application, ApplicationInput, Modal, Page, StageHistoryEntry } from './types/application'
 import type { BoardConfiguration, BoardColumn, HiringStage } from './types/board'
 import type { CardView, UserPreferencesSnapshot, UserPreferencesUpdate } from './types/userSettings'
 import type { User } from 'firebase/auth'
-import { detectBrowserTimeZone, formatTimestamp, timeZoneLabel } from './utils/format'
+import {
+  detectBrowserTimeZone,
+  formatApplicationEventSchedule,
+  formatEventDay,
+  formatEventMonth,
+  formatTimestamp,
+  timeZoneLabel,
+} from './utils/format'
 import { getNotes, getStageHistory } from './utils/applications'
 import { DEFAULT_USER_PREFERENCES, isValidDailyApplicationGoal, isValidIanaTimeZone } from './utils/userSettings.mjs'
 import { createUndoActionStateUpdater, type UndoAction } from './utils/undoActionState.mjs'
@@ -33,8 +45,18 @@ import {
   reconcileArchiveSelection,
   toggleVisibleArchiveSelection,
 } from './utils/archiveSelection.mjs'
+import {
+  getNextApplicationEventBoundary,
+  getUpcomingApplicationEventPreview,
+} from './utils/applicationEvents.mjs'
 import { getApplicationErrorMessage, getArchiveErrorMessage, getNoteErrorMessage } from './services/applicationService'
 import { getUserSettingsErrorMessage } from './services/userSettingsService'
+
+type UpcomingEventNavigation = {
+  applicationId: string
+  eventId: string
+  requestId: number
+}
 
 function Logo() {
   return <div className="brand-mark"><span /><span /><span /></div>
@@ -81,6 +103,8 @@ function AuthenticatedApp({ user }: { user: User }) {
   const [modal, setModal] = useState<Modal>(null)
   const [selected, setSelected] = useState<Application | null>(null)
   const [detailTab, setDetailTab] = useState('Overview')
+  const [upcomingEventNavigation, setUpcomingEventNavigation] = useState<UpcomingEventNavigation | null>(null)
+  const upcomingNavigationSequence = useRef(0)
   const [dragged, setDragged] = useState<string | null>(null)
   const [toast, setToast] = useState('')
   const [toastIsError, setToastIsError] = useState(false)
@@ -153,6 +177,11 @@ function AuthenticatedApp({ user }: { user: User }) {
   const activeApplications = useMemo(
     () => visibleApplications.filter((app) => !app.isArchived),
     [visibleApplications],
+  )
+  const upcomingEventFeed = useUpcomingApplicationEvents(
+    user.uid,
+    activeApplications,
+    page === 'board' || (modal === 'details' && detailTab === 'Events'),
   )
   const archivedApplications = useMemo(
     () => visibleApplications
@@ -250,9 +279,37 @@ function AuthenticatedApp({ user }: { user: User }) {
   }
 
   const openDetails = (app: Application) => {
+    setUpcomingEventNavigation(null)
     setSelected(app)
     setDetailTab('Overview')
     setModal('details')
+  }
+
+  const openUpcomingEvent = (applicationId: string, eventId: string) => {
+    const application = activeApplications.find((item) => item.id === applicationId)
+    if (!application) {
+      retryApplications()
+      notify('This application is no longer available. Your upcoming schedule is refreshing.', null, true)
+      return
+    }
+    setSelected(application)
+    setDetailTab('Events')
+    setUpcomingEventNavigation({
+      applicationId,
+      eventId,
+      requestId: ++upcomingNavigationSequence.current,
+    })
+    setModal('details')
+  }
+
+  const closeDetails = () => {
+    setUpcomingEventNavigation(null)
+    setModal(null)
+  }
+
+  const changeDetailTab = (tab: string) => {
+    if (tab !== 'Events') setUpcomingEventNavigation(null)
+    setDetailTab(tab)
   }
 
   const persistStageChange = async (
@@ -415,7 +472,10 @@ function AuthenticatedApp({ user }: { user: User }) {
     setDragged(null)
     try {
       const archiveToken = await archiveApplication(id)
-      if (selected?.id === id && modal === 'details') setModal(null)
+      if (selected?.id === id && modal === 'details') {
+        setUpcomingEventNavigation(null)
+        setModal(null)
+      }
       notify(`${app.company} archived`, null, false, async () => {
         if (!beginArchiveWrite(id)) throw new Error('This application is already being updated.')
         try {
@@ -624,6 +684,7 @@ function AuthenticatedApp({ user }: { user: User }) {
             isApplicationsLoading || boardStore.loading || !configuration ? <LoadingScreen /> : <>
         {page === 'board' && (
           <Dashboard
+            eventFeed={upcomingEventFeed}
             applications={filtered}
             stageOptions={availableStages}
             configuration={configuration}
@@ -642,6 +703,7 @@ function AuthenticatedApp({ user }: { user: User }) {
             onAddToStage={openAddApplication}
             onQuick={() => { setImportStatus('idle'); setModal('quick') }}
             onDetails={openDetails}
+            onOpenUpcomingEvent={openUpcomingEvent}
             onMove={moveApp}
             onArchive={archiveApp}
             dragged={dragged}
@@ -704,9 +766,12 @@ function AuthenticatedApp({ user }: { user: User }) {
         app={visibleApplications.find((item) => item.id === selected.id) || selected}
           configuration={configuration!}
           tab={detailTab}
-          setTab={setDetailTab}
-          onClose={() => setModal(null)}
-        onEdit={() => setModal('edit')}
+          setTab={changeDetailTab}
+          eventNavigation={upcomingEventNavigation?.applicationId === selected.id ? upcomingEventNavigation : null}
+          eventFeed={upcomingEventFeed.byApplication.get(selected.id)
+            || { events: [], isLoading: false, error: 'Upcoming events could not be loaded.' }}
+          onClose={closeDetails}
+        onEdit={() => { setUpcomingEventNavigation(null); setModal('edit') }}
           onArchive={() => archiveApp(selected.id)}
           stageOptions={availableStages}
           timeZone={timeZone}
@@ -1091,12 +1156,14 @@ function LogoutConfirmationDialog({ pending, error, onClose, onConfirm }: {
 }
 
 type DashboardProps = {
+  eventFeed: UpcomingApplicationEventFeed
   applications: Application[]; stageOptions: HiringStage[]; configuration: BoardConfiguration
   cardView: CardView; onCardViewChange: (view: CardView) => void
   hiddenStageIds: Set<string>; setHiddenStageIds: Dispatch<SetStateAction<Set<string>>>
   timeZone: string; query: string; setQuery: (v: string) => void
   filterOpen: boolean; setFilterOpen: (v: boolean) => void; filterStage: string; setFilterStage: (v: string) => void
-  onAdd: () => void; onAddToStage: (stageId: string) => void; onQuick: () => void; onDetails: (app: Application) => void; onMove: (id: string, stageId: string) => void
+  onAdd: () => void; onAddToStage: (stageId: string) => void; onQuick: () => void; onDetails: (app: Application) => void
+  onOpenUpcomingEvent: (applicationId: string, eventId: string) => void; onMove: (id: string, stageId: string) => void
   onArchive: (id: string) => Promise<void>; dragged: string | null; setDragged: (id: string | null) => void
   goalsEnabled: boolean; goalProgress: ReturnType<typeof calculateDailyApplicationProgress>
   goalStatus: 'loading' | 'unavailable' | 'ready'; onConfigureGoals: () => void
@@ -1301,7 +1368,11 @@ function Dashboard(props: DashboardProps) {
           }}><span><Icon name="archive" /></span><b>Drop to archive</b></div>}
         </section>
         <aside className="widgets">
-          <UpcomingEvents />
+          <UpcomingEvents
+            eventFeed={props.eventFeed}
+            timeZone={props.timeZone}
+            onOpenEvent={props.onOpenUpcomingEvent}
+          />
           {props.goalStatus !== 'ready'
             ? <GoalsWidget progress={props.goalProgress} status={props.goalStatus} onConfigure={props.onConfigureGoals} />
             : props.goalsEnabled
@@ -1549,9 +1620,78 @@ function RemoveStageDialog({ stage, onClose, onConfirm }: { stage: string; onClo
   </section></div>
 }
 
-function UpcomingEvents() {
-  return <section className="widget"><div className="widget-title"><div><span className="widget-icon"><Icon name="calendar" /></span><h3>Upcoming</h3></div><span className="widget-status">Not connected</span></div>
-    <div className="widget-empty">Events will appear here when calendar integration is available.</div>
+function UpcomingEvents({
+  eventFeed,
+  timeZone,
+  onOpenEvent,
+}: {
+  eventFeed: UpcomingApplicationEventFeed
+  timeZone: string
+  onOpenEvent: (applicationId: string, eventId: string) => void
+}) {
+  const { events, isLoading, error, retry } = eventFeed
+  const [now, setNow] = useState(() => new Date())
+
+  useEffect(() => {
+    const boundary = getNextApplicationEventBoundary(events, now, timeZone)
+    const timer = boundary
+      ? window.setTimeout(() => setNow(new Date()), Math.max(0, boundary.getTime() - Date.now() + 10))
+      : null
+    const refresh = () => setNow(new Date())
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refresh()
+    }
+
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refreshWhenVisible)
+    return () => {
+      if (timer !== null) window.clearTimeout(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+    }
+  }, [events, now, timeZone])
+
+  const preview = useMemo(
+    () => getUpcomingApplicationEventPreview(events, now, timeZone),
+    [events, now, timeZone],
+  )
+
+  return <section className="widget">
+    <div className="widget-title"><div><span className="widget-icon"><Icon name="calendar" /></span><h3>Upcoming</h3></div></div>
+    {isLoading
+      ? <div className="widget-empty event-widget-message" role="status">Loading upcoming events…</div>
+      : error
+        ? <div className="widget-empty event-widget-error" role="alert"><span>Upcoming events could not be loaded.</span><button type="button" onClick={retry}>Try again</button></div>
+        : preview.events.length === 0
+          ? <div className="widget-empty event-widget-empty"><Icon name="calendar" size={18} /><b>No upcoming events</b><span>Scheduled application events will appear here.</span></div>
+          : <>
+            <div className="event-list">
+              {preview.events.map((event) => {
+                const indicatorValue = event.allDay
+                  ? new Date(`${event.startDate}T12:00:00Z`).toISOString()
+                  : event.startAt
+                const indicatorTimeZone = event.allDay ? 'UTC' : timeZone
+                const schedule = formatApplicationEventSchedule(event, timeZone)
+                return <button
+                  className="event-row upcoming-event-row"
+                  key={`${event.applicationId}:${event.id}`}
+                  type="button"
+                  aria-label={`${event.title}. ${event.company}, ${event.role}. ${schedule}. Open application events.`}
+                  onClick={() => onOpenEvent(event.applicationId, event.id)}
+                >
+                  <span className="event-line" />
+                  <span className="event-date"><small>{formatEventMonth(indicatorValue, indicatorTimeZone)}</small><b>{formatEventDay(indicatorValue, indicatorTimeZone)}</b></span>
+                  <span className="event-copy upcoming-event-copy">
+                    <b>{event.title}</b>
+                    <small>{event.company} · {event.role}</small>
+                    <em>{schedule}</em>
+                  </span>
+                  <span className="upcoming-event-chevron" aria-hidden="true"><Icon name="chevron" size={13} /></span>
+                </button>
+              })}
+            </div>
+            {preview.totalCount > preview.events.length && <div className="event-widget-count">Showing {preview.events.length} of {preview.totalCount} upcoming events</div>}
+          </>}
   </section>
 }
 
@@ -1573,7 +1713,7 @@ function GoalsWidget({ progress, status, onConfigure }: {
   return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{count}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${status === 'ready' ? progress.progressPercentage : 0}%` }} /></div><p aria-live="polite">{message}</p></section>
 }
 
-function DetailsModal({ app, configuration, tab, setTab, onClose, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage, uid, notify }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; onClose: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void; uid: string; notify: (message: string) => void }) {
+function DetailsModal({ app, configuration, tab, setTab, eventNavigation, eventFeed, onClose, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage, uid, notify }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; eventNavigation: UpcomingEventNavigation | null; eventFeed: ApplicationEventFeedItem; onClose: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void; uid: string; notify: (message: string) => void }) {
   const [noteEditor, setNoteEditor] = useState<{ id?: string; title: string; body: string } | null>(null)
   const [noteMenu, setNoteMenu] = useState<string | null>(null)
   const [timelineMenu, setTimelineMenu] = useState<string | null>(null)
@@ -1637,6 +1777,8 @@ function DetailsModal({ app, configuration, tab, setTab, onClose, onEdit, onArch
         uid={uid}
         applicationId={app.id}
         timeZone={timeZone}
+        eventNavigation={eventNavigation?.applicationId === app.id ? eventNavigation : null}
+        sharedEventFeed={eventFeed}
         createRequest={createEventRequest}
         onCreateRequestHandled={acknowledgeEventRequest}
         onNotify={notify}

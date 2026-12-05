@@ -90,10 +90,70 @@ export function getLocalEventDateTime(instant, timeZone) {
   }
 }
 
-function getEventSortValue(event) {
+function getEventSortValue(event, timeZone) {
   return event.allDay
-    ? Date.parse(`${parseDate(event.startDate).toString()}T00:00:00Z`)
+    ? parseDate(event.startDate).toZonedDateTime({
+      timeZone,
+      plainTime: Temporal.PlainTime.from('00:00'),
+    }).epochMilliseconds
     : Date.parse(event.startAt)
+}
+
+function compareEvents(left, right, timeZone) {
+  const scheduleOrder = getEventSortValue(left, timeZone) - getEventSortValue(right, timeZone)
+  if (scheduleOrder !== 0) return scheduleOrder
+  const applicationOrder = (left.applicationId || '').localeCompare(right.applicationId || '')
+  return applicationOrder || left.id.localeCompare(right.id)
+}
+
+export function isApplicationEventUpcoming(event, now, timeZone) {
+  const nowMillis = now instanceof Date ? now.getTime() : Number(now)
+  if (!Number.isFinite(nowMillis) || !isValidIanaTimeZone(timeZone)) {
+    throw new Error('Event eligibility requires a valid date and time zone.')
+  }
+  if (event.allDay) return event.endDate > getCalendarDate(new Date(nowMillis), timeZone)
+  return Date.parse(event.endAt) > nowMillis
+}
+
+export function sortUpcomingApplicationEvents(events, now, timeZone) {
+  const nowMillis = now instanceof Date ? now.getTime() : Number(now)
+  if (!Number.isFinite(nowMillis) || !isValidIanaTimeZone(timeZone)) {
+    throw new Error('Event sorting requires a valid date and time zone.')
+  }
+  return events
+    .filter((event) => isApplicationEventUpcoming(event, nowMillis, timeZone))
+    .sort((left, right) => compareEvents(left, right, timeZone))
+}
+
+export function getUpcomingApplicationEventPreview(events, now, timeZone, limit = 5) {
+  if (!Number.isInteger(limit) || limit < 1) throw new Error('The upcoming event limit must be a positive integer.')
+  const upcoming = sortUpcomingApplicationEvents(events, now, timeZone)
+  return { events: upcoming.slice(0, limit), totalCount: upcoming.length }
+}
+
+export function getNextApplicationEventBoundary(events, now, timeZone) {
+  const nowMillis = now instanceof Date ? now.getTime() : Number(now)
+  if (!Number.isFinite(nowMillis) || !isValidIanaTimeZone(timeZone)) {
+    throw new Error('Event scheduling requires a valid date and time zone.')
+  }
+  const today = getCalendarDate(new Date(nowMillis), timeZone)
+  const boundaries = events.flatMap((event) => {
+    if (event.allDay) return []
+    const end = Date.parse(event.endAt)
+    return end > nowMillis ? [end] : []
+  })
+
+  if (events.some((event) => event.allDay && event.endDate > today)) {
+    const nextDate = Temporal.PlainDate.from(today).add({ days: 1 })
+    boundaries.push(nextDate.toZonedDateTime({
+      timeZone,
+      plainTime: Temporal.PlainTime.from('00:00'),
+    }).epochMilliseconds)
+  }
+
+  return boundaries.length
+    ? new Date(boundaries.reduce((earliest, boundary) => Math.min(earliest, boundary), Number.POSITIVE_INFINITY))
+    : null
 }
 
 export function groupApplicationEvents(events, now, timeZone) {
@@ -112,7 +172,7 @@ export function groupApplicationEvents(events, now, timeZone) {
     ;(isPast ? past : upcoming).push(event)
   }
 
-  upcoming.sort((left, right) => getEventSortValue(left) - getEventSortValue(right))
-  past.sort((left, right) => getEventSortValue(right) - getEventSortValue(left))
+  upcoming.sort((left, right) => compareEvents(left, right, timeZone))
+  past.sort((left, right) => compareEvents(right, left, timeZone))
   return { upcoming, past }
 }

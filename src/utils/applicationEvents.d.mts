@@ -12,8 +12,29 @@ export function getLocalEventDateTime(
   timeZone: string,
 ): { date: string; time: string }
 type EventDateFields =
-  | { allDay: true; startDate: string; endDate: string }
-  | { allDay: false; startAt: string; endAt: string }
+  | { id: string; applicationId?: string; allDay: true; startDate: string; endDate: string }
+  | { id: string; applicationId?: string; allDay: false; startAt: string; endAt: string }
+export function isApplicationEventUpcoming(
+  event: EventDateFields,
+  now: Date | number,
+  timeZone: string,
+): boolean
+export function sortUpcomingApplicationEvents<T extends EventDateFields>(
+  events: T[],
+  now: Date | number,
+  timeZone: string,
+): T[]
+export function getUpcomingApplicationEventPreview<T extends EventDateFields>(
+  events: T[],
+  now: Date | number,
+  timeZone: string,
+  limit?: number,
+): { events: T[]; totalCount: number }
+export function getNextApplicationEventBoundary(
+  events: EventDateFields[],
+  now: Date | number,
+  timeZone: string,
+): Date | null
 export function groupApplicationEvents<T extends EventDateFields>(
   events: T[],
   now: Date | number,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './Icon'
 import { useDismissibleMenu } from '../hooks/useDismissibleMenu'
@@ -18,6 +18,7 @@ import {
 import { commonTimeZones } from '../data/timezones'
 import { detectBrowserTimeZone, formatEventDate, formatEventTime, timeZoneLabel } from '../utils/format'
 import { firebaseDb } from '../lib/firebase'
+import type { ApplicationEventFeedItem } from '../hooks/useUpcomingApplicationEvents'
 
 type EventForm = {
   title: string
@@ -137,6 +138,8 @@ export function ApplicationEvents({
   uid,
   applicationId,
   timeZone,
+  eventNavigation,
+  sharedEventFeed,
   createRequest,
   onCreateRequestHandled,
   onNotify,
@@ -144,6 +147,8 @@ export function ApplicationEvents({
   uid: string
   applicationId: string
   timeZone: string
+  eventNavigation: { eventId: string; requestId: number } | null
+  sharedEventFeed?: ApplicationEventFeedItem
   createRequest: number
   onCreateRequestHandled: () => void
   onNotify: (message: string) => void
@@ -159,11 +164,20 @@ export function ApplicationEvents({
   const [isSaving, setIsSaving] = useState(false)
   const [formError, setFormError] = useState('')
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
+  const eventsContainerRef = useRef<HTMLDivElement>(null)
+  const handledNavigationRef = useRef<number | null>(null)
+  const navigationEventId = eventNavigation?.eventId
+  const navigationRequestId = eventNavigation?.requestId
+  const hasSharedEventFeed = sharedEventFeed !== undefined
+  const displayedEvents = sharedEventFeed?.events ?? events
+  const displayedIsLoading = sharedEventFeed?.isLoading ?? isLoading
+  const displayedLoadError = sharedEventFeed?.error ?? loadError
   const { menuRef, triggerRef } = useDismissibleMenu(openMenuId !== null, () => setOpenMenuId(null))
   const startChoices = useEventChoices(editor?.form.startDate || '', editor?.form.startTime || '', editor?.form.timeZone || timeZone)
   const endChoices = useEventChoices(editor?.form.endDate || '', editor?.form.endTime || '', editor?.form.timeZone || timeZone)
 
   useEffect(() => {
+    if (hasSharedEventFeed) return
     if (!firebaseDb) return
     let active = true
     const unsubscribe = subscribeToApplicationEvents(uid, applicationId, (nextEvents) => {
@@ -180,12 +194,46 @@ export function ApplicationEvents({
       active = false
       unsubscribe()
     }
-  }, [uid, applicationId])
+  }, [uid, applicationId, hasSharedEventFeed])
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 60_000)
     return () => window.clearInterval(timer)
   }, [])
+
+  useLayoutEffect(() => {
+    if (!navigationEventId || navigationRequestId === undefined || displayedIsLoading || displayedLoadError
+      || handledNavigationRef.current === navigationRequestId) return
+    handledNavigationRef.current = navigationRequestId
+    const target = Array.from(eventsContainerRef.current?.querySelectorAll<HTMLElement>('[data-event-id]') || [])
+      .find((element) => element.dataset.eventId === navigationEventId)
+    if (!target) return
+
+    const container = target.closest<HTMLElement>('.detail-content')
+    if (container) {
+      const targetBounds = target.getBoundingClientRect()
+      const containerBounds = container.getBoundingClientRect()
+      let nextScrollTop = container.scrollTop
+      if (targetBounds.top < containerBounds.top) {
+        nextScrollTop += targetBounds.top - containerBounds.top
+      } else if (targetBounds.bottom > containerBounds.bottom) {
+        nextScrollTop += targetBounds.bottom - containerBounds.bottom
+      }
+      if (nextScrollTop !== container.scrollTop) {
+        container.scrollTo({
+          top: nextScrollTop,
+          behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        })
+      }
+    }
+
+    target.classList.add('upcoming-event-highlight')
+    const timer = window.setTimeout(() => target.classList.remove('upcoming-event-highlight'), 2200)
+    return () => {
+      window.clearTimeout(timer)
+      target.classList.remove('upcoming-event-highlight')
+    }
+  }, [navigationEventId, navigationRequestId, displayedIsLoading, displayedLoadError])
 
   useEffect(() => {
     if (createRequest === 0) return
@@ -194,7 +242,7 @@ export function ApplicationEvents({
     onCreateRequestHandled()
   }, [createRequest, onCreateRequestHandled, timeZone])
 
-  const groups = useMemo(() => groupApplicationEvents(events, now, timeZone), [events, now, timeZone])
+  const groups = useMemo(() => groupApplicationEvents(displayedEvents, now, timeZone), [displayedEvents, now, timeZone])
 
   const openNewEvent = () => {
     setEditor({ eventId: null, form: createDefaultForm(timeZone) })
@@ -305,11 +353,11 @@ export function ApplicationEvents({
     }
   }
 
-  return <div className="application-events">
+  return <div className="application-events" ref={eventsContainerRef}>
     <div className="section-heading"><h3>Events</h3><button onClick={openNewEvent}><Icon name="plus" size={15} />Create event</button></div>
-    {loadError && <p className="form-error" role="alert">{loadError}</p>}
+    {displayedLoadError && <p className="form-error" role="alert">{displayedLoadError}</p>}
     {formError && !editor && <p className="form-error" role="alert">{formError}</p>}
-    {isLoading && !loadError ? <p className="events-loading" aria-live="polite">Loading events…</p> : loadError && events.length === 0 ? null : <>
+    {displayedIsLoading && !displayedLoadError ? <p className="events-loading" aria-live="polite">Loading events…</p> : displayedLoadError && displayedEvents.length === 0 ? null : <>
       {(['upcoming', 'past'] as const).map((group) => {
         const groupEvents = groups[group]
         if (group === 'past' && groupEvents.length === 0 && groups.upcoming.length === 0) return null
@@ -318,7 +366,7 @@ export function ApplicationEvents({
         }
         return <section className="event-group" key={group}>
           <h4>{group === 'upcoming' ? 'Upcoming' : 'Past'} <span>{groupEvents.length}</span></h4>
-          {groupEvents.map((event) => <article className="application-event-card" key={event.id}>
+          {groupEvents.map((event) => <article className="application-event-card" data-event-id={event.id} key={event.id}>
             <span className="application-event-icon"><Icon name="calendar" size={16} /></span>
             <div className="application-event-copy">
               <b>{event.title}</b>

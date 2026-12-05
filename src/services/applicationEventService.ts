@@ -1,7 +1,9 @@
 import { FirebaseError } from 'firebase/app'
 import {
   Timestamp,
+  deleteField,
   doc,
+  getDoc,
   onSnapshot,
   runTransaction,
   serverTimestamp,
@@ -9,16 +11,18 @@ import {
 } from 'firebase/firestore'
 import { getApplicationEventsCollection, getApplicationsCollection, getFirestoreDatabase } from './firestoreReferences'
 import type { ApplicationEvent, ApplicationEventInput, ApplicationEventKind } from '../types/applicationEvent'
+import type { GoogleCalendarEventLink } from '../types/googleCalendar'
 import { isValidEventDate } from '../utils/applicationEvents.mjs'
+import { isValidGoogleCalendarEventLink } from '../utils/googleCalendar.mjs'
 import { isValidIanaTimeZone } from '../utils/userSettings.mjs'
 
 const eventKinds: ApplicationEventKind[] = ['interview', 'assessment', 'follow-up', 'other']
 
 export class ApplicationEventOperationError extends Error {
-  readonly code: 'invalid-event' | 'application-not-found' | 'event-not-found' | 'deletion-in-progress'
+  readonly code: 'invalid-event' | 'application-not-found' | 'event-not-found' | 'deletion-in-progress' | 'event-updated' | 'calendar-link-changed'
 
   constructor(
-    code: 'invalid-event' | 'application-not-found' | 'event-not-found' | 'deletion-in-progress',
+    code: ApplicationEventOperationError['code'],
     message: string,
   ) {
     super(message)
@@ -76,7 +80,19 @@ function mapEvent(id: string, value: Record<string, unknown>): ApplicationEvent 
     || typeof value.location !== 'string' || typeof value.notes !== 'string') {
     throw new Error('An event is missing required fields.')
   }
-  const base = { id, title: value.title, kind: value.kind as ApplicationEventKind, location: value.location, notes: value.notes, createdAt, updatedAt }
+  const googleCalendarLink = value.googleCalendarLink === undefined
+    ? undefined
+    : mapGoogleCalendarLink(value.googleCalendarLink)
+  const base = {
+    id,
+    title: value.title,
+    kind: value.kind as ApplicationEventKind,
+    location: value.location,
+    notes: value.notes,
+    createdAt,
+    updatedAt,
+    ...(googleCalendarLink ? { googleCalendarLink } : {}),
+  }
 
   if (value.allDay === true) {
     if (typeof value.startDate !== 'string' || typeof value.endDate !== 'string'
@@ -96,7 +112,31 @@ function mapEvent(id: string, value: Record<string, unknown>): ApplicationEvent 
   return { ...base, allDay: false, startAt, endAt, timeZone: value.timeZone }
 }
 
-function serializeEvent(input: ReturnType<typeof validateInput>, createdAt: unknown) {
+function mapGoogleCalendarLink(value: unknown): GoogleCalendarEventLink {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('An event contains invalid Google Calendar linkage metadata.')
+  }
+  const raw = value as Record<string, unknown>
+  const calendarId = raw.calendarId
+  const eventId = raw.eventId
+  const htmlLink = raw.htmlLink
+  const lastExportedAt = asIsoString(raw.lastExportedAt)
+  const link = { calendarId, eventId, htmlLink, lastExportedAt }
+  if (typeof calendarId !== 'string'
+    || typeof eventId !== 'string'
+    || (htmlLink !== null && typeof htmlLink !== 'string')
+    || !lastExportedAt
+    || !isValidGoogleCalendarEventLink(link)) {
+    throw new Error('An event contains invalid Google Calendar linkage metadata.')
+  }
+  return { calendarId, eventId, htmlLink, lastExportedAt }
+}
+
+function serializeEvent(
+  input: ReturnType<typeof validateInput>,
+  createdAt: unknown,
+  googleCalendarLink?: GoogleCalendarEventLink,
+) {
   return {
     title: input.title,
     kind: input.kind,
@@ -108,6 +148,12 @@ function serializeEvent(input: ReturnType<typeof validateInput>, createdAt: unkn
     timeZone: input.allDay ? null : input.timeZone,
     location: input.location,
     notes: input.notes,
+    ...(googleCalendarLink ? {
+      googleCalendarLink: {
+        ...googleCalendarLink,
+        lastExportedAt: Timestamp.fromDate(new Date(googleCalendarLink.lastExportedAt)),
+      },
+    } : {}),
     createdAt,
     updatedAt: serverTimestamp(),
   }
@@ -137,7 +183,7 @@ export async function saveApplicationEvent(
   applicationId: string,
   eventId: string | null,
   input: ApplicationEventInput,
-): Promise<void> {
+): Promise<ApplicationEvent> {
   const validated = validateInput(input)
   const database = getFirestoreDatabase()
   const applicationReference = doc(getApplicationsCollection(uid), applicationId)
@@ -154,6 +200,7 @@ export async function saveApplicationEvent(
     }
 
     let createdAt: unknown = serverTimestamp()
+    let googleCalendarLink: GoogleCalendarEventLink | undefined
     if (eventId) {
       const eventSnapshot = await transaction.get(eventReference)
       if (!eventSnapshot.exists()) {
@@ -161,8 +208,97 @@ export async function saveApplicationEvent(
       }
       createdAt = eventSnapshot.data().createdAt
       if (!(createdAt instanceof Timestamp)) throw new Error('The saved event creation time is invalid.')
+      const currentLink = eventSnapshot.data().googleCalendarLink
+      if (currentLink !== undefined) googleCalendarLink = mapGoogleCalendarLink(currentLink)
     }
-    transaction.set(eventReference, serializeEvent(validated, createdAt))
+    transaction.set(eventReference, serializeEvent(validated, createdAt, googleCalendarLink))
+  })
+
+  const savedEvent = await getDoc(eventReference)
+  if (!savedEvent.exists()) throw new Error('The event could not be read after it was saved.')
+  return mapEvent(savedEvent.id, savedEvent.data())
+}
+
+export async function saveGoogleCalendarEventLink(
+  uid: string,
+  applicationId: string,
+  eventId: string,
+  link: Omit<GoogleCalendarEventLink, 'lastExportedAt'>,
+  expectedUpdatedAt: string,
+): Promise<ApplicationEvent> {
+  const database = getFirestoreDatabase()
+  const applicationReference = doc(getApplicationsCollection(uid), applicationId)
+  const eventReference = doc(getApplicationEventsCollection(uid, applicationId), eventId)
+  await runTransaction(database, async (transaction) => {
+    const applicationSnapshot = await transaction.get(applicationReference)
+    if (!applicationSnapshot.exists()) {
+      throw new ApplicationEventOperationError('application-not-found', 'This application no longer exists.')
+    }
+    if (applicationSnapshot.data().eventsDeletionToken != null) {
+      throw new ApplicationEventOperationError('deletion-in-progress', 'This application is being permanently deleted. Try again after the operation finishes.')
+    }
+    const eventSnapshot = await transaction.get(eventReference)
+    if (!eventSnapshot.exists()) {
+      throw new ApplicationEventOperationError('event-not-found', 'This event no longer exists. Refresh and try again.')
+    }
+    const current = eventSnapshot.data()
+    const updatedAt = asIsoString(current.updatedAt)
+    if (updatedAt !== expectedUpdatedAt) {
+      throw new ApplicationEventOperationError('event-updated', 'This event changed while it was being exported. Refresh and export the latest version.')
+    }
+    const currentLink = current.googleCalendarLink === undefined
+      ? undefined
+      : mapGoogleCalendarLink(current.googleCalendarLink)
+    if (currentLink && (currentLink.calendarId !== link.calendarId || currentLink.eventId !== link.eventId)) {
+      throw new ApplicationEventOperationError('calendar-link-changed', 'This event is already linked to a different Google Calendar event.')
+    }
+    transaction.update(eventReference, {
+      googleCalendarLink: {
+        ...link,
+        htmlLink: link.htmlLink,
+        lastExportedAt: serverTimestamp(),
+      },
+      updatedAt: serverTimestamp(),
+    })
+  })
+
+  const savedEvent = await getDoc(eventReference)
+  if (!savedEvent.exists()) throw new ApplicationEventOperationError('event-not-found', 'This event no longer exists.')
+  return mapEvent(savedEvent.id, savedEvent.data())
+}
+
+export async function clearGoogleCalendarEventLink(
+  uid: string,
+  applicationId: string,
+  eventId: string,
+  expectedLink: Pick<GoogleCalendarEventLink, 'calendarId' | 'eventId'>,
+): Promise<void> {
+  const database = getFirestoreDatabase()
+  const applicationReference = doc(getApplicationsCollection(uid), applicationId)
+  const eventReference = doc(getApplicationEventsCollection(uid, applicationId), eventId)
+  await runTransaction(database, async (transaction) => {
+    const applicationSnapshot = await transaction.get(applicationReference)
+    if (!applicationSnapshot.exists()) {
+      throw new ApplicationEventOperationError('application-not-found', 'This application no longer exists.')
+    }
+    if (applicationSnapshot.data().eventsDeletionToken != null) {
+      throw new ApplicationEventOperationError('deletion-in-progress', 'This application is being permanently deleted. Try again after the operation finishes.')
+    }
+    const eventSnapshot = await transaction.get(eventReference)
+    if (!eventSnapshot.exists()) {
+      throw new ApplicationEventOperationError('event-not-found', 'This event no longer exists.')
+    }
+    const currentLink = eventSnapshot.data().googleCalendarLink === undefined
+      ? undefined
+      : mapGoogleCalendarLink(eventSnapshot.data().googleCalendarLink)
+    if (!currentLink) return
+    if (currentLink.calendarId !== expectedLink.calendarId || currentLink.eventId !== expectedLink.eventId) {
+      throw new ApplicationEventOperationError('calendar-link-changed', 'This event is linked to a different Google Calendar item.')
+    }
+    transaction.update(eventReference, {
+      googleCalendarLink: deleteField(),
+      updatedAt: serverTimestamp(),
+    })
   })
 }
 

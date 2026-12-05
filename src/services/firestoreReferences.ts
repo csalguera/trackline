@@ -25,3 +25,8 @@ export function getUserPreferencesReference(uid: string) {
   if (!uid) throw new Error('An authenticated user is required to access preferences.')
   return doc(getFirestoreDatabase(), 'users', uid, 'settings', 'preferences')
 }
+
+export function getGoogleCalendarSettingsReference(uid: string) {
+  if (!uid) throw new Error('An authenticated user is required to access Google Calendar settings.')
+  return doc(getFirestoreDatabase(), 'users', uid, 'settings', 'googleCalendar')
+}

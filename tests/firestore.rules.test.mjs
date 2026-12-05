@@ -59,6 +59,18 @@ function userSettingsData(overrides = {}) {
   }
 }
 
+function googleCalendarSettingsData(overrides = {}) {
+  return {
+    googleAccountId: 'google-subject',
+    googleAccountEmail: 'person@example.com',
+    calendarId: 'calendar@example.com',
+    calendarName: 'Trackline',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...overrides,
+  }
+}
+
 function boardConfigurationData(overrides = {}) {
   const columns = [
     { id: 'column-interested', order: 0, foundationalStageId: 'interested' },
@@ -162,6 +174,30 @@ test('owners can create, read, and update preferences without changing creation 
   }
   await assertFails(deleteDoc(preferences))
   await assertFails(setDoc(doc(alice, settingsPath('alice', 'other')), userSettingsData()))
+})
+
+test('Google Calendar settings are owner-scoped and never accept access tokens', async (testEnvironment) => {
+  const alice = testEnvironment.authenticatedContext('alice').firestore()
+  const settings = doc(alice, settingsPath('alice', 'googleCalendar'))
+  await assertSucceeds(setDoc(settings, googleCalendarSettingsData()))
+  const created = (await getDoc(settings)).data()
+  await assertSucceeds(updateDoc(settings, {
+    updatedAt: serverTimestamp(),
+    setupState: 'in-progress',
+    setupStartedAt: serverTimestamp(),
+  }))
+  const updated = (await getDoc(settings)).data()
+  if (!updated.createdAt.isEqual(created.createdAt) || updated.googleAccountId !== created.googleAccountId) {
+    throw new Error('Updating Google Calendar setup changed its account identity or creation time.')
+  }
+  await assertFails(updateDoc(settings, {
+    accessToken: 'must-never-be-stored',
+    updatedAt: serverTimestamp(),
+  }))
+
+  const bob = testEnvironment.authenticatedContext('bob').firestore()
+  await assertFails(getDoc(doc(bob, settingsPath('alice', 'googleCalendar'))))
+  await assertFails(setDoc(doc(bob, settingsPath('alice', 'googleCalendar')), googleCalendarSettingsData()))
 })
 
 test('preferences are isolated to the authenticated owner', async (testEnvironment) => {
@@ -626,6 +662,7 @@ test('application events are owner-scoped, validated, and protected during paren
   const application = doc(alice, applicationPath('alice'))
   const event = doc(alice, `${applicationPath('alice')}/events/event-1`)
   const allDayEvent = doc(alice, `${applicationPath('alice')}/events/event-all-day`)
+  const linkedEvent = doc(alice, `${applicationPath('alice')}/events/event-linked`)
   await assertSucceeds(setDoc(application, applicationData()))
   await assertSucceeds(setDoc(event, timedEventData()))
   await assertSucceeds(setDoc(allDayEvent, timedEventData({
@@ -635,6 +672,22 @@ test('application events are owner-scoped, validated, and protected during paren
     startDate: '2026-12-05',
     endDate: '2026-12-06',
     timeZone: null,
+  })))
+  await assertSucceeds(setDoc(linkedEvent, timedEventData({
+    googleCalendarLink: {
+      calendarId: 'calendar@example.com',
+      eventId: '0'.repeat(52),
+      htmlLink: 'https://calendar.google.com/calendar/event?eid=example',
+      lastExportedAt: serverTimestamp(),
+    },
+  })))
+  await assertFails(setDoc(doc(alice, `${applicationPath('alice')}/events/invalid-link`), timedEventData({
+    googleCalendarLink: {
+      calendarId: 'calendar@example.com',
+      eventId: 'not-a-calendar-id',
+      htmlLink: null,
+      lastExportedAt: serverTimestamp(),
+    },
   })))
   await assertSucceeds(getDoc(event))
   await assertFails(setDoc(doc(alice, `${applicationPath('alice')}/events/invalid-event`), timedEventData({
@@ -677,6 +730,7 @@ test('application events are owner-scoped, validated, and protected during paren
   }))
   await assertSucceeds(deleteDoc(event))
   await assertSucceeds(deleteDoc(allDayEvent))
+  await assertSucceeds(deleteDoc(linkedEvent))
   await assertSucceeds(deleteDoc(application))
 })
 

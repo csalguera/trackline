@@ -262,6 +262,37 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function validGoogleCalendarSettings(data) {
+      return data.keys().hasOnly([
+          'googleAccountId', 'googleAccountEmail', 'calendarId', 'calendarName',
+          'setupState', 'setupStartedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'googleAccountId', 'googleAccountEmail', 'calendarId', 'calendarName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.googleAccountId is string
+        && data.googleAccountId.size() > 0
+        && data.googleAccountId.size() <= 256
+        && data.googleAccountEmail is string
+        && data.googleAccountEmail.size() > 0
+        && data.googleAccountEmail.size() <= 320
+        && (
+          data.calendarId == null
+          || (data.calendarId is string && data.calendarId.size() > 0 && data.calendarId.size() <= 1024)
+        )
+        && data.calendarName == 'Trackline'
+        && (
+          (!('setupState' in data) && !('setupStartedAt' in data))
+          || (
+            data.setupState in ['in-progress', 'uncertain']
+            && data.setupStartedAt is timestamp
+          )
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{uid}/settings/preferences {
       allow read: if ownsUserData(uid);
       allow create: if ownsUserData(uid)
@@ -282,6 +313,19 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
       allow update: if ownsUserData(uid)
         && validBoardConfiguration(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    match /users/{uid}/settings/googleCalendar {
+      allow read: if ownsUserData(uid);
+      allow create: if ownsUserData(uid)
+        && validGoogleCalendarSettings(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if ownsUserData(uid)
+        && validGoogleCalendarSettings(request.resource.data)
+        && request.resource.data.googleAccountId == resource.data.googleAccountId
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.updatedAt == request.time;
     }
@@ -328,7 +372,8 @@ service cloud.firestore {
         function validEvent(data) {
           return data.keys().hasOnly([
               'title', 'kind', 'allDay', 'startAt', 'endAt', 'startDate',
-              'endDate', 'timeZone', 'location', 'notes', 'createdAt', 'updatedAt'
+                'endDate', 'timeZone', 'location', 'notes', 'googleCalendarLink',
+                'createdAt', 'updatedAt'
             ])
             && data.keys().hasAll([
               'title', 'kind', 'allDay', 'startAt', 'endAt', 'startDate',
@@ -367,6 +412,31 @@ service cloud.firestore {
             && data.location.size() <= 200
             && data.notes is string
             && data.notes.size() <= 2000
+            && (
+              !('googleCalendarLink' in data)
+              || (
+                data.googleCalendarLink is map
+                && data.googleCalendarLink.keys().hasOnly([
+                  'calendarId', 'eventId', 'htmlLink', 'lastExportedAt'
+                ])
+                && data.googleCalendarLink.keys().hasAll([
+                  'calendarId', 'eventId', 'htmlLink', 'lastExportedAt'
+                ])
+                && data.googleCalendarLink.calendarId is string
+                && data.googleCalendarLink.calendarId.size() > 0
+                && data.googleCalendarLink.calendarId.size() <= 1024
+                && data.googleCalendarLink.eventId is string
+                && data.googleCalendarLink.eventId.matches('^[0-9a-v]{52}$')
+                && (
+                  data.googleCalendarLink.htmlLink == null
+                  || (
+                    data.googleCalendarLink.htmlLink is string
+                    && data.googleCalendarLink.htmlLink.size() <= 2048
+                  )
+                )
+                && data.googleCalendarLink.lastExportedAt is timestamp
+              )
+            )
             && data.createdAt is timestamp
             && data.updatedAt is timestamp;
         }

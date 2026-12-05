@@ -18,6 +18,8 @@ import {
 import { commonTimeZones } from '../data/timezones'
 import { detectBrowserTimeZone, formatEventDate, formatEventTime, timeZoneLabel } from '../utils/format'
 import { firebaseDb } from '../lib/firebase'
+import type { Application } from '../types/application'
+import { useGoogleCalendar } from '../hooks/useGoogleCalendar'
 import type { ApplicationEventFeedItem } from '../hooks/useUpcomingApplicationEvents'
 
 type EventForm = {
@@ -33,6 +35,7 @@ type EventForm = {
   timeZone: string
   location: string
   notes: string
+  exportToCalendar: boolean
 }
 
 type EventChoice = { instant: string; offset: string }
@@ -62,6 +65,7 @@ function createDefaultForm(timeZone: string): EventForm {
     timeZone: eventTimeZone,
     location: '',
     notes: '',
+    exportToCalendar: false,
   }
 }
 
@@ -137,6 +141,7 @@ function eventDateLabel(event: ApplicationEvent, userTimeZone: string) {
 export function ApplicationEvents({
   uid,
   applicationId,
+  application,
   timeZone,
   eventNavigation,
   sharedEventFeed,
@@ -146,12 +151,13 @@ export function ApplicationEvents({
 }: {
   uid: string
   applicationId: string
+  application: Application
   timeZone: string
   eventNavigation: { eventId: string; requestId: number } | null
   sharedEventFeed?: ApplicationEventFeedItem
   createRequest: number
   onCreateRequestHandled: () => void
-  onNotify: (message: string) => void
+  onNotify: (message: string, isError?: boolean) => void
 }) {
   const [events, setEvents] = useState<ApplicationEvent[]>([])
   const [isLoading, setIsLoading] = useState(Boolean(firebaseDb))
@@ -163,7 +169,9 @@ export function ApplicationEvents({
   const [isDeleting, setIsDeleting] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [formError, setFormError] = useState('')
+  const [calendarRetryEventId, setCalendarRetryEventId] = useState<string | null>(null)
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
+  const calendar = useGoogleCalendar()
   const eventsContainerRef = useRef<HTMLDivElement>(null)
   const handledNavigationRef = useRef<number | null>(null)
   const navigationEventId = eventNavigation?.eventId
@@ -328,13 +336,58 @@ export function ApplicationEvents({
     setIsSaving(true)
     setFormError('')
     try {
-      await saveApplicationEvent(uid, applicationId, eventId, input)
+      const savedEvent = await saveApplicationEvent(uid, applicationId, eventId, input)
       setEditor(null)
-      onNotify(eventId ? 'Event updated' : 'Event created')
+      if (!eventId && form.exportToCalendar) {
+        try {
+          await calendar.addEventToCalendar(application, savedEvent)
+          setCalendarRetryEventId(null)
+          onNotify('Event created and added to Google Calendar')
+        } catch (calendarError) {
+          setCalendarRetryEventId(savedEvent.id)
+          onNotify(`Event saved, but Google Calendar export failed: ${calendarError instanceof Error ? calendarError.message : 'Try exporting again.'}`, true)
+        }
+      } else {
+        onNotify(eventId ? 'Event updated' : 'Event created')
+      }
     } catch (error) {
       setFormError(getApplicationEventErrorMessage(error))
     } finally {
       setIsSaving(false)
+    }
+  }
+
+  const runCalendarAction = async (event: ApplicationEvent, operation: 'add' | 'update' | 'remove') => {
+    setOpenMenuId(null)
+    setCalendarRetryEventId(null)
+    try {
+      if (operation === 'add') {
+        await calendar.addEventToCalendar(application, event)
+        onNotify('Event added to Google Calendar')
+      } else if (operation === 'update') {
+        await calendar.updateCalendarEvent(application, event)
+        onNotify('Google Calendar event updated')
+      } else {
+        await calendar.removeCalendarEvent(applicationId, event)
+        onNotify('Google Calendar event removed')
+      }
+    } catch (calendarError) {
+      onNotify(calendarError instanceof Error ? calendarError.message : 'Google Calendar could not be updated.', true)
+    }
+  }
+
+  const retryCalendarExport = async () => {
+    const event = displayedEvents.find((item) => item.id === calendarRetryEventId)
+    if (!event) {
+      setCalendarRetryEventId(null)
+      return
+    }
+    try {
+      await calendar.addEventToCalendar(application, event)
+      setCalendarRetryEventId(null)
+      onNotify('Event added to Google Calendar')
+    } catch (calendarError) {
+      onNotify(calendarError instanceof Error ? calendarError.message : 'Google Calendar could not be updated.', true)
     }
   }
 
@@ -357,6 +410,11 @@ export function ApplicationEvents({
     <div className="section-heading"><h3>Events</h3><button onClick={openNewEvent}><Icon name="plus" size={15} />Create event</button></div>
     {displayedLoadError && <p className="form-error" role="alert">{displayedLoadError}</p>}
     {formError && !editor && <p className="form-error" role="alert">{formError}</p>}
+    {calendarRetryEventId && displayedEvents.some((event) => event.id === calendarRetryEventId) && <div className="calendar-export-retry" role="alert">
+      <p>The event is saved in Trackline, but its Google Calendar export is incomplete. You can retry safely.</p>
+      <button className="secondary-button" disabled={!calendar.isAuthorized || calendar.busyEventIds.has(`${applicationId}:${calendarRetryEventId}`)} onClick={() => void retryCalendarExport()}>Retry export</button>
+      <button className="icon-button" aria-label="Dismiss export retry" onClick={() => setCalendarRetryEventId(null)}><Icon name="close" size={14} /></button>
+    </div>}
     {displayedIsLoading && !displayedLoadError ? <p className="events-loading" aria-live="polite">Loading events…</p> : displayedLoadError && displayedEvents.length === 0 ? null : <>
       {(['upcoming', 'past'] as const).map((group) => {
         const groupEvents = groups[group]
@@ -371,6 +429,7 @@ export function ApplicationEvents({
             <div className="application-event-copy">
               <b>{event.title}</b>
               <small>{eventKinds.find((kind) => kind.value === event.kind)?.label} · {eventDateLabel(event, timeZone)}</small>
+              {event.googleCalendarLink && <small className="calendar-event-linked">Added to Google Calendar</small>}
               {event.location && <small>{event.location}</small>}
               {event.notes && <p>{event.notes}</p>}
             </div>
@@ -382,6 +441,13 @@ export function ApplicationEvents({
               aria-expanded={openMenuId === event.id}
             ><Icon name="dots" size={17} /></button>
             {openMenuId === event.id && <div className="card-menu event-card-menu" ref={menuRef}>
+              {event.googleCalendarLink
+                ? <>
+                  <button onClick={() => { calendar.openCalendarEvent(event); setOpenMenuId(null) }}><Icon name="link" />Open in Google Calendar</button>
+                  <button disabled={!calendar.isAuthorized || calendar.busyEventIds.has(`${applicationId}:${event.id}`)} title={!calendar.isAuthorized ? 'Reauthorize Google Calendar in Settings first' : undefined} onClick={() => void runCalendarAction(event, 'update')}><Icon name="calendar" />Update Google Calendar</button>
+                  <button disabled={!calendar.isAuthorized || calendar.busyEventIds.has(`${applicationId}:${event.id}`)} title={!calendar.isAuthorized ? 'Reauthorize Google Calendar in Settings first' : undefined} onClick={() => void runCalendarAction(event, 'remove')}><Icon name="link" />Remove from Google Calendar</button>
+                </>
+                : <button disabled={!calendar.isAuthorized || !calendar.settings?.calendarId || calendar.busyEventIds.has(`${applicationId}:${event.id}`)} title={!calendar.isAuthorized ? 'Connect Google Calendar in Settings first' : undefined} onClick={() => void runCalendarAction(event, 'add')}><Icon name="calendar" />Add to Google Calendar</button>}
               <button onClick={() => openExistingEvent(event)}><Icon name="edit" />Edit event</button>
               <button className="danger-text" onClick={() => { setDeleteTarget(event); setDeleteError(''); setOpenMenuId(null) }}><Icon name="trash" />Delete event</button>
             </div>}
@@ -408,6 +474,11 @@ export function ApplicationEvents({
             {!editor.form.allDay && endChoices.choices.length > 1 && <label className="full">End time occurs twice<select value={endChoices.choices.find((choice) => choice.instant === editor.form.endInstantChoice)?.instant || endChoices.choices[0].instant} onChange={(event) => setEditor((current) => current ? { ...current, form: { ...current.form, endInstantChoice: event.target.value } } : null)}>{endChoices.choices.map((choice, index) => <option key={choice.instant} value={choice.instant}>Occurrence {index + 1} (UTC{choice.offset})</option>)}</select></label>}
             <label className="full">Location<input maxLength={200} value={editor.form.location} onChange={(event) => setEditor((current) => current ? { ...current, form: { ...current.form, location: event.target.value } } : null)} placeholder="Optional" /></label>
             <label className="full">Notes<textarea maxLength={2000} value={editor.form.notes} onChange={(event) => setEditor((current) => current ? { ...current, form: { ...current.form, notes: event.target.value } } : null)} placeholder="Optional details" /></label>
+            {!editor.eventId && <label className="full event-calendar-export-option">
+              <span><input type="checkbox" checked={editor.form.exportToCalendar} disabled={!calendar.isAuthorized || !calendar.settings?.calendarId || isSaving} onChange={(event) => setEditor((current) => current ? { ...current, form: { ...current.form, exportToCalendar: event.target.checked } } : null)} />Also add to Google Calendar</span>
+              <small>{calendar.isAuthorized ? 'Unchecked by default. This action exports the saved event once; future changes are manual.' : 'Connect Google Calendar in Settings to enable optional export.'}</small>
+            </label>}
+            {editor.eventId && displayedEvents.find((event) => event.id === editor.eventId)?.googleCalendarLink && <p className="form-hint full">Saving changes here does not update the Google Calendar copy. Choose Update Google Calendar from the event menu when you are ready.</p>}
             {!editor.form.allDay && (startChoices.error || endChoices.error) && <p className="form-hint full" role="status">{startChoices.error || endChoices.error}</p>}
             {editor.form.allDay && <p className="form-hint full">The end date is included in the event.</p>}
           </div>
@@ -419,7 +490,7 @@ export function ApplicationEvents({
 
     {deleteTarget && createPortal(<div className="modal-backdrop center event-editor-backdrop" onMouseDown={(event) => { event.stopPropagation(); if (!isDeleting) setDeleteTarget(null) }}>
       <section className="dialog confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-event-title" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="dialog-header"><div><h2 id="delete-event-title">Delete this event?</h2><p>“{deleteTarget.title}” will be permanently removed from this application.</p></div><button className="icon-button" disabled={isDeleting} onClick={() => setDeleteTarget(null)} aria-label="Cancel event deletion"><Icon name="close" /></button></div>
+        <div className="dialog-header"><div><h2 id="delete-event-title">Delete this event?</h2><p>“{deleteTarget.title}” will be permanently removed from this application.</p>{deleteTarget.googleCalendarLink && <p className="form-hint">Its Google Calendar copy will remain. Remove that copy separately before deleting if desired.</p>}</div><button className="icon-button" disabled={isDeleting} onClick={() => setDeleteTarget(null)} aria-label="Cancel event deletion"><Icon name="close" /></button></div>
         {deleteError && <p className="form-error event-form-error" role="alert">{deleteError}</p>}
         <div className="dialog-footer"><button className="secondary-button" disabled={isDeleting} onClick={() => setDeleteTarget(null)}>Cancel</button><button className="danger-button" disabled={isDeleting} onClick={() => void confirmDelete()}>{isDeleting ? 'Deleting…' : 'Delete event'}</button></div>
       </section>

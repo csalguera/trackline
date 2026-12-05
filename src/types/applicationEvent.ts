@@ -1,3 +1,5 @@
+import type { GoogleCalendarEventLink } from './googleCalendar'
+
 export type ApplicationEventKind = 'interview' | 'assessment' | 'follow-up' | 'other'
 
 type ApplicationEventBase = {
@@ -8,6 +10,7 @@ type ApplicationEventBase = {
   notes: string
   createdAt: string
   updatedAt: string
+  googleCalendarLink?: GoogleCalendarEventLink
 }
 
 export type ApplicationEvent = ApplicationEventBase & (
@@ -24,7 +27,7 @@ export type ApplicationEvent = ApplicationEventBase & (
     }
 )
 
-type ApplicationEventInputBase = Omit<ApplicationEventBase, 'id' | 'createdAt' | 'updatedAt'>
+type ApplicationEventInputBase = Omit<ApplicationEventBase, 'id' | 'createdAt' | 'updatedAt' | 'googleCalendarLink'>
 
 export type ApplicationEventInput = ApplicationEventInputBase & (
   | {

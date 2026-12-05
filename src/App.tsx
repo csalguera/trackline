@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom'
 import { Icon } from './components/Icon'
 import { BackendConnectionCheck } from './dev/BackendConnectionCheck'
 import { ApplicationEvents } from './components/ApplicationEvents'
+import { GoogleCalendarSettings } from './components/GoogleCalendarSettings'
+import { GoogleCalendarProvider } from './contexts/GoogleCalendarContext'
 import { BoardManagementDialogs, type BoardManagementRequest } from './components/BoardManagementDialogs'
 import { useBoardConfiguration } from './hooks/useBoardConfiguration'
 import { getStagesForColumn, getStageColorStyle } from './utils/boardConfiguration.mjs'
@@ -70,7 +72,7 @@ function App() {
   if (isLoading) return <LoadingScreen />
   if (!user) return <AuthScreen onSignIn={() => void signInWithGoogle()} isSigningIn={isSigningIn} error={error} />
 
-  return <AuthenticatedApp key={user.uid} user={user} />
+  return <GoogleCalendarProvider key={user.uid} user={user}><AuthenticatedApp key={user.uid} user={user} /></GoogleCalendarProvider>
 }
 
 function AuthenticatedApp({ user }: { user: User }) {
@@ -743,7 +745,7 @@ function AuthenticatedApp({ user }: { user: User }) {
                 effectiveTimeZone={timeZone}
                 saving={userSettingsStore.saving}
                 onSave={saveUserPreferences}
-                notify={(message) => notify(message)}
+                notify={(message, isError = false) => notify(message, null, isError)}
                 onOpenBoardManagement={() => {
                   setPage('board')
                   setBoardManagement({ type: 'manage-columns' })
@@ -782,7 +784,7 @@ function AuthenticatedApp({ user }: { user: User }) {
           onDeleteNote={deleteNote}
           onDeleteStage={requestStageRemoval}
           uid={user.uid}
-          notify={(message) => notify(message)}
+          notify={(message, isError = false) => notify(message, null, isError)}
         />
       )}
       {modal === 'add' && <ApplicationForm
@@ -1716,7 +1718,7 @@ function GoalsWidget({ progress, status, onConfigure }: {
   return <section className="widget goals-widget"><div className="widget-title"><div><span className="widget-icon teal"><Icon name="goal" /></span><h3>Today's goal</h3></div><div className="goal-widget-actions"><span>{count}</span><button onClick={onConfigure} aria-label="Configure daily goal"><Icon name="settings" size={15} /></button></div></div><div className="progress"><span style={{ width: `${status === 'ready' ? progress.progressPercentage : 0}%` }} /></div><p aria-live="polite">{message}</p></section>
 }
 
-function DetailsModal({ app, configuration, tab, setTab, eventNavigation, eventFeed, onClose, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage, uid, notify }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; eventNavigation: UpcomingEventNavigation | null; eventFeed: ApplicationEventFeedItem; onClose: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void; uid: string; notify: (message: string) => void }) {
+function DetailsModal({ app, configuration, tab, setTab, eventNavigation, eventFeed, onClose, onEdit, onArchive, stageOptions, timeZone, onMove, onSaveNote, onDeleteNote, onDeleteStage, uid, notify }: { app: Application; configuration: BoardConfiguration; tab: string; setTab: (tab: string) => void; eventNavigation: UpcomingEventNavigation | null; eventFeed: ApplicationEventFeedItem; onClose: () => void; onEdit: () => void; onArchive: () => void; stageOptions: HiringStage[]; timeZone: string; onMove: (stageId: string) => void; onSaveNote: (applicationId: string, note: { id?: string; title?: string; body: string }) => Promise<void>; onDeleteNote: (applicationId: string, noteId: string) => Promise<void>; onDeleteStage: (applicationId: string, entry: StageHistoryEntry) => void; uid: string; notify: (message: string, isError?: boolean) => void }) {
   const [noteEditor, setNoteEditor] = useState<{ id?: string; title: string; body: string } | null>(null)
   const [noteMenu, setNoteMenu] = useState<string | null>(null)
   const [timelineMenu, setTimelineMenu] = useState<string | null>(null)
@@ -1779,6 +1781,7 @@ function DetailsModal({ app, configuration, tab, setTab, eventNavigation, eventF
         key={`${uid}:${app.id}`}
         uid={uid}
         applicationId={app.id}
+        application={app}
         timeZone={timeZone}
         eventNavigation={eventNavigation?.applicationId === app.id ? eventNavigation : null}
         sharedEventFeed={eventFeed}
@@ -2069,7 +2072,6 @@ function Settings({ user, applications, configuration, preferences, effectiveTim
   notify: (message: string) => void
   onOpenBoardManagement: () => void
 }) {
-  const [connected, setConnected] = useState(false)
   const [dark, setDark] = useState(false)
   const [draftGoalsEnabled, setDraftGoalsEnabled] = useState(preferences.goalsEnabled)
   const [draftGoalTarget, setDraftGoalTarget] = useState(String(preferences.dailyApplicationGoal))
@@ -2150,14 +2152,7 @@ function Settings({ user, applications, configuration, preferences, effectiveTim
                 : <label className="full">Current device time zone<input value={`${timeZoneLabel(effectiveTimeZone)} (automatic)`} readOnly /></label>}
             </div>
           </section>
-          <section className="settings-card" id="calendar">
-            <div className="settings-card-title"><h2>Google Calendar</h2><p>Calendar integration is not configured in this prototype.</p></div>
-            <div className="connection-row">
-              <span className="google-calendar-icon"><Icon name="calendar" /></span>
-              <div><b>{connected ? 'Calendar connection demo enabled' : 'Calendar not connected'}</b><small>This control does not connect or synchronize a Google Calendar.</small></div>
-              <button className={connected ? 'secondary-button' : 'primary-button'} onClick={() => setConnected(!connected)}>{connected ? 'Reset demo' : 'Demo control'}</button>
-            </div>
-          </section>
+          <GoogleCalendarSettings />
           <section className="settings-card" id="goals" tabIndex={-1}>
             <div className="setting-toggle-row">
               <div><h2>Daily application goal</h2><p>Set a gentle daily target. You can change or disable it anytime.</p></div>

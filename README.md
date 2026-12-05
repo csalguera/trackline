@@ -45,7 +45,7 @@ The project is designed for students, recent graduates, career changers, and oth
 - **Cloud application storage** — Applications are loaded and synchronized through a Firestore subcollection owned by the signed-in Firebase UID.
 - **Application editing** — Company, position, location, employment type, application date, compensation, job URL, and description can be updated without replacing stage history or other metadata.
 - **Persisted stage movement** — Hiring-stage changes, backward-move corrections, and stage history are stored together on the application document.
-- **Per-account preferences** — Daily goal and time-zone preferences remain browser-local and are stored under keys scoped to the authenticated Firebase UID.
+- **Per-account preferences** — Daily goal, time-zone, and card-view preferences are stored in the signed-in user's Firestore settings document.
 - **Kanban application board** — Applications are grouped by hiring stage, including Interested, Applied, Phone Screen, Assessment, Interview, Final Interview, and Offer.
 - **Application creation** — Users can add an application manually with company, role, location, employment type, stage, and related fields.
 - **Application details** — Application cards open a detail drawer with overview, notes, timeline, and events views.
@@ -60,24 +60,22 @@ The project is designed for students, recent graduates, career changers, and oth
 - **Persistent archiving and restoration** — Applications can be archived to Firestore and restored to their unchanged hiring stage across sessions and devices.
 - **Archive management** — Archived applications are searchable, sortable by archive date, restorable individually or in bulk, and can be permanently deleted after confirmation.
 - **Daily goals** — Users can enable a daily application target and view progress against a hard-coded demonstration progress count.
-- **Upcoming events widget** — The dashboard displays prototype recruiter calls, reviews, and interview deadlines.
-- **Event dialog** — Applications can open an event form for interviews, assessments, follow-ups, or other events with time-zone options.
+- **Persistent application events** — Interviews, assessments, follow-ups, and other events are stored in Firestore with date, time-zone, location, and notes.
+- **Manual Google Calendar export** — Users can optionally export individual events to a dedicated Trackline calendar, update or remove an export, and open it in Google Calendar. Exports never synchronize automatically.
 - **Time-zone preferences** — The application detects the browser time zone and allows the preference to be saved locally.
-- **Settings page** — Settings include profile information, prototype calendar connection controls, daily goals, hiring-stage presentation, and appearance controls.
+- **Settings page** — Settings include profile information, Google Calendar connection controls, daily goals, hiring-stage presentation, and appearance controls.
 - **Responsive navigation** — The desktop sidebar becomes a fixed mobile header and drawer-style navigation on smaller screens.
 - **Local feedback** — Toast notifications provide feedback for stage changes, notes, archiving, restoration, and settings actions.
 - **Keyboard and accessibility behavior** — The interface uses semantic buttons and form controls, focus indicators, dialog labels, and Escape/outside-click dismissal for menus.
 
 ### Prototype-only or incomplete functionality
 
-The following interactions are user-interface demonstrations rather than integrations with external services or complete management features:
+The following interactions are user-interface demonstrations rather than complete management features:
 
-- Google Calendar controls and event creation are simulated. They do not create real calendar events.
 - Quick Add validates a URL and simulates a one-second import, then presents fixed demonstration application data.
 - Daily Goal progress is not currently calculated from applications created during the current day.
-- The upcoming-event list is a neutral disconnected state; it does not update from user-created events.
 - Application overview editing now saves the supported application fields, and a provided job posting URL can be opened. Job descriptions are shown in full rather than fetched from a URL.
-- Google Calendar, dark appearance, and hiring-stage reorder/rename/add controls are demonstrations rather than working integrations or saved preferences.
+- Dark appearance and hiring-stage reorder/rename/add controls are demonstrations rather than saved preferences.
 
 ## Technology Stack
 
@@ -95,7 +93,7 @@ The following interactions are user-interface demonstrations rather than integra
 | Custom CSS          | Primary visual implementation, layout, responsive states, and component styling |
 | Oxlint              | JavaScript and React linting                                                    |
 
-The backend currently exposes one authenticated Firebase callable for connectivity verification; it does not read or write Firestore. Cloud Firestore stores application records, embedded application notes, and archive state; events and preferences are not fully synchronized.
+The backend currently exposes one authenticated Firebase callable for connectivity verification; it does not read or write Firestore. Cloud Firestore stores application records, embedded application notes, archive state, application events, preferences, and Google Calendar linkage metadata.
 
 ## Getting Started
 
@@ -135,6 +133,7 @@ Replace `<repository-url>` with the repository's GitHub or source-control URL.
    VITE_FIREBASE_STORAGE_BUCKET=
    VITE_FIREBASE_MESSAGING_SENDER_ID=
    VITE_FIREBASE_APP_ID=
+   VITE_GOOGLE_CALENDAR_CLIENT_ID=
    ```
 
    Fill in the values from the Firebase web app configuration. `.env.local` is ignored by Git; `.env.example` contains variable names only.
@@ -172,6 +171,29 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 npm run test:rules
 ```
 
 The tests cover authenticated ownership, unauthenticated access, cross-user access, immutable creation timestamps, valid stages, note count validation, archive-state transitions, legacy applications, and deletion restrictions.
+
+### Configure Google Calendar
+
+Google Calendar is optional and uses Google Identity Services' browser token flow. It does not require a redirect URI or a server-side token exchange. To enable it:
+
+1. In the Google Cloud project associated with the app, enable the **Google Calendar API**.
+2. Configure the Google Auth Platform consent screen and add these scopes:
+   - `openid` and `email` are used only to verify that the authorized Google account matches the Google account linked to the signed-in Firebase user.
+   - `https://www.googleapis.com/auth/calendar.app.created` permits Trackline to create a dedicated calendar and manage events on calendars created by this application. Trackline does not request access to the user's other calendars.
+3. Create an OAuth client ID for a **Web application** and add the app's local and deployed origins under **Authorized JavaScript origins**. For local Vite development, include `http://localhost:5173` (and any other local host/port actually used). If the consent screen is in testing mode, add the test accounts.
+4. Put the client ID (not a client secret) in `.env.local`:
+
+   ```dotenv
+   VITE_GOOGLE_CALENDAR_CLIENT_ID=your-web-client-id.apps.googleusercontent.com
+   ```
+
+5. Restart Vite and connect Google Calendar from **Settings**. The first authorization creates a dedicated calendar named **Trackline**. If an API request times out during calendar creation, Trackline records an uncertain setup state and will not silently create another calendar; check Google Calendar before explicitly retrying.
+
+If the deployment uses a restrictive Content Security Policy, allow Google Identity Services at `https://accounts.google.com/gsi/client`, its authorization frames at `https://accounts.google.com/gsi/`, and `https://www.googleapis.com` for API requests. A popup-based authorization flow should use the `Cross-Origin-Opener-Policy: same-origin-allow-popups` policy when COOP headers are configured.
+
+Access tokens are kept only in memory and are discarded on expiry, disconnect, sign-out, or account change. Calendar event export is opt-in per new event or an explicit action on an existing event. Event edits are not sent automatically; use **Update Google Calendar** when desired. Removing an exported copy is also a separate action. Deleting a local event leaves its Google Calendar copy untouched and the app warns about this before deletion. Disconnecting does not delete already exported calendar events.
+
+The integration was not verified against a live Google OAuth client or Calendar account as part of local implementation; complete the interactive consent and event-flow checks in a configured environment.
 
 ### Cloud Functions and Local Emulators
 
@@ -353,20 +375,19 @@ Trackline uses Firebase Authentication for identity and Cloud Firestore for appl
 
 - Firestore document IDs are the canonical application IDs. Documents include a stable `stageId` alongside the existing display label, a date-only `date` string, Timestamp-valued stage history, and server-generated `createdAt`/`updatedAt` metadata.
 - Applications created by the current client include `isArchived: false`, `archivedAt: null`, and `archiveToken: null`. Legacy documents without these fields are treated as active. `archiveToken` is an opaque per-archive operation identifier used to prevent a stale Undo action from restoring a later archive operation.
-- Archiving/restoration updates only archive metadata and `updatedAt`; the hiring stage, stage history, application ID, notes, and other application fields are retained. `archivedAt` and `updatedAt` are server-generated Firestore Timestamps. Permanent deletion is only exposed for archived applications and deletes the application document, including its embedded notes and timeline.
+- Archiving/restoration updates only archive metadata and `updatedAt`; the hiring stage, stage history, application ID, notes, and other application fields are retained. `archivedAt` and `updatedAt` are server-generated Firestore Timestamps. Permanent deletion is only exposed for archived applications and deletes the application document and its event subcollection; notes and stage history are stored inline.
 - Firestore rules deny unauthenticated access, enforce UID ownership, validate required application fields and stages, preserve original creation timestamps, require the note count to match the embedded note collection, limit each collection to 100 notes, validate archive metadata and server timestamps, and allow deletion only for archived documents.
 - Notes are stored in the application's existing `noteEntries` array at `users/{uid}/applications/{applicationId}`. Each entry has a stable `id`, optional `title`, required `body`, `createdAt` Firestore Timestamp, and nullable `editedAt` Firestore Timestamp. The `notes` field is maintained as the collection count and derived from the collection when applications are loaded.
 - Creating, editing, and deleting notes runs a Firestore transaction against the owning application document. Only note fields, the note count, and the application's `updatedAt` are written; concurrent changes to the document are retried by Firestore. Note timestamps are client-generated Firestore Timestamps because server timestamp transforms cannot be used inside embedded array entries; application `updatedAt` continues using a server timestamp.
 - Firestore Security Rules enforce ownership, note-count consistency, and the collection-size limit. Rules do not validate each embedded note's individual fields; the client validates required body text and the 120-character title / 5,000-character body limits. Deploy the updated rules with the Firebase CLI command below before using persistent notes.
-- Goals are stored under `trackline:<Firebase UID>:goals`.
-- The selected time zone is stored under `trackline:<Firebase UID>:time-zone`.
+- Preferences are stored at `users/{uid}/settings/preferences` and protected by owner-only Firestore rules.
 - Existing unscoped prototype application data is left untouched and is not imported into Firestore.
-- Archive state is stored on the application document, so it synchronizes across sessions and devices. Restoration returns the same application document to its existing stage. Permanent deletion removes only the selected archived document; the current data model stores notes and stage history inline and has no application subcollections.
-- Calendar events, daily goal progress, and other settings do not have Firestore persistence.
-- Preference `localStorage` failures fall back to in-memory behavior where storage guards are implemented.
-- Applications and archive changes synchronize between devices when signed into the same Firebase account. Preferences and prototype events do not.
+- Archive state is stored on the application document, so it synchronizes across sessions and devices. Restoration returns the same application document to its existing stage. Permanent deletion removes only the selected archived document and associated event subcollection documents.
+- Daily goal progress and appearance settings remain incomplete; Calendar integration metadata and application events are stored in Firestore.
+- Google Calendar connection metadata is stored at `users/{uid}/settings/googleCalendar`; browser access tokens are never persisted.
+- Applications, application events, preferences, and archive changes synchronize between devices when signed into the same Firebase account. Google access tokens are not stored.
 
-Clearing browser site data removes the local goals and time-zone preferences but does not delete Firestore application records.
+Clearing browser site data does not delete Firestore application records, events, or preferences.
 
 ## Responsive Design
 
@@ -381,7 +402,7 @@ The interface uses desktop, tablet, and mobile CSS breakpoints:
 
 ## Development Status
 
-Trackline is an active university final-project implementation. Google authentication, Firestore-backed application records, persisted stage movement, structured application notes, and archive management are implemented. Calendar integration, daily goal progress, and several settings remain demonstration-only or browser-local.
+Trackline is an active university final-project implementation. Google authentication, Firestore-backed application records and events, persisted stage movement, structured application notes, archive management, and optional manual Google Calendar exports are implemented. Daily goal progress and several settings remain demonstration-only or browser-local.
 
 The Firebase project must have Authentication and Firestore configured, and the security rules must be deployed before cloud application management works.
 
@@ -390,14 +411,14 @@ The Firebase project must have Authentication and Firestore configured, and the 
 - [x] Add real authentication and Google sign-in.
 - [x] Persist job applications and stage movements in Cloud Firestore.
 - [x] Persist structured application notes in Cloud Firestore.
-- [ ] Implement real Google Calendar event creation and synchronization.
+- [x] Add optional, explicit Google Calendar export, update, and removal actions for application events.
 - [ ] Replace simulated URL import with reviewed job-posting data extraction.
 - [x] Add application editing for supported job details.
 - [x] Persist application archiving and restoration in Cloud Firestore.
 - [x] Permanently delete archived applications with ownership and archive-state checks.
 - [ ] Implement custom stage creation, reordering, and renaming.
 - [ ] Derive daily goal progress from persisted user actions.
-- [ ] Add application-level deadline and event state rather than prototype event data.
+- [x] Persist application-level event state and time-zone-aware schedules in Firestore.
 - [ ] Expand automated tests for state transitions and persistence.
 - [ ] Continue accessibility improvements, including dialog focus management and complete keyboard workflows.
 - [ ] Add a browser extension or listing-capture workflow for faster application entry.

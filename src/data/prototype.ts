@@ -42,4 +42,5 @@ export const seedApplications: Application[] = seedApplicationFixtures.map((appl
   isArchived: false,
   archivedAt: null,
   archiveToken: null,
+  restoreToken: null,
 }))

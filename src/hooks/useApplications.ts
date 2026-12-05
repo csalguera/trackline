@@ -63,7 +63,7 @@ export function useApplications(uid: string) {
     (applicationId: string, noteId: string) => deleteApplicationNote(uid, applicationId, noteId),
     [uid],
   )
-  const archive = useCallback((id: string) => archiveApplication(uid, id), [uid])
+  const archive = useCallback((id: string, expectedRestoreToken?: string) => archiveApplication(uid, id, expectedRestoreToken), [uid])
   const restore = useCallback((id: string, expectedArchiveToken?: string) => restoreApplication(uid, id, expectedArchiveToken), [uid])
   const permanentlyDelete = useCallback((id: string) => permanentlyDeleteApplication(uid, id), [uid])
   const retry = useCallback(() => setRetryCount((count) => count + 1), [])

@@ -20,17 +20,24 @@ service cloud.firestore {
     }
 
     function validArchiveState(data) {
-      return !data.keys().hasAny(['isArchived', 'archivedAt', 'archiveToken'])
+      return !data.keys().hasAny(['isArchived', 'archivedAt', 'archiveToken', 'restoreToken'])
         || (
           data.isArchived is bool
           && (
-            (data.isArchived == false && data.archivedAt == null && data.archiveToken == null)
+            (data.isArchived == false
+              && data.archivedAt == null
+              && data.archiveToken == null
+              && (data.get('restoreToken', null) == null
+                || (data.get('restoreToken', null) is string
+                  && data.get('restoreToken', '').size() > 0
+                  && data.get('restoreToken', '').size() <= 100)))
             || (
               data.isArchived == true
               && data.archivedAt is timestamp
               && data.archiveToken is string
               && data.archiveToken.size() > 0
               && data.archiveToken.size() <= 100
+              && data.get('restoreToken', null) == null
             )
           )
         );
@@ -39,7 +46,8 @@ service cloud.firestore {
     function archiveStateUnchanged() {
       return request.resource.data.get('isArchived', false) == resource.data.get('isArchived', false)
         && request.resource.data.get('archivedAt', null) == resource.data.get('archivedAt', null)
-        && request.resource.data.get('archiveToken', null) == resource.data.get('archiveToken', null);
+        && request.resource.data.get('archiveToken', null) == resource.data.get('archiveToken', null)
+        && request.resource.data.get('restoreToken', null) == resource.data.get('restoreToken', null);
     }
 
     function validArchiveTransition() {
@@ -51,12 +59,16 @@ service cloud.firestore {
           && request.resource.data.get('archiveToken', null) is string
           && request.resource.data.get('archiveToken', '').size() > 0
           && request.resource.data.get('archiveToken', '').size() <= 100
+          && request.resource.data.get('restoreToken', null) == null
         )
         || (
           resource.data.get('isArchived', false) == true
           && request.resource.data.get('isArchived', false) == false
           && request.resource.data.get('archivedAt', null) == null
           && request.resource.data.get('archiveToken', null) == null
+          && request.resource.data.get('restoreToken', null) is string
+          && request.resource.data.get('restoreToken', '').size() > 0
+          && request.resource.data.get('restoreToken', '').size() <= 100
         );
     }
 
@@ -66,7 +78,7 @@ service cloud.firestore {
           'jobPostingUrl', 'description', 'deadline', 'deadlineAt',
           'notes', 'noteEntries', 'stageHistory', 'logo', 'tone',
           'salary', 'type', 'createdAt', 'updatedAt',
-          'isArchived', 'archivedAt', 'archiveToken'
+          'isArchived', 'archivedAt', 'archiveToken', 'restoreToken'
         ])
         && data.keys().hasAll([
           'company', 'role', 'location', 'stage', 'stageId', 'date',
@@ -120,6 +132,7 @@ service cloud.firestore {
         && request.resource.data.isArchived == false
         && request.resource.data.archivedAt == null
         && request.resource.data.archiveToken == null
+        && request.resource.data.restoreToken == null
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if ownsUserData(uid)

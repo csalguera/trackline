@@ -46,6 +46,7 @@ export type Application = {
   isArchived: boolean
   archivedAt: string | null
   archiveToken: string | null
+  restoreToken: string | null
   location: string
   date?: string
   jobPostingUrl?: string

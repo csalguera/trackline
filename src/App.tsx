@@ -313,9 +313,17 @@ function AuthenticatedApp({ user }: { user: User }) {
     const app = archivedApplications.find((item) => item.id === id)
     if (!app || !beginArchiveWrite(id)) return
     try {
-      await restoreApplication(id)
+      const restoreToken = await restoreApplication(id)
       setArchiveSelection((ids) => ids.filter((selectedId) => selectedId !== id))
-      notify(`${app.company} restored`)
+      notify(`${app.company} restored`, null, false, async () => {
+        if (!beginArchiveWrite(id)) throw new Error('This application is already being updated.')
+        try {
+          await archiveApplication(id, restoreToken)
+          return `${app.company} restoration undone`
+        } finally {
+          finishArchiveWrite(id)
+        }
+      })
     } catch (error) {
       notify(getArchiveErrorMessage(error), null, true)
     } finally {

@@ -32,10 +32,10 @@ export class NoteOperationError extends Error {
 }
 
 export class ArchiveOperationError extends Error {
-  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed'
+  readonly code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed'
 
   constructor(
-    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed',
+    code: 'application-not-found' | 'already-archived' | 'not-archived' | 'archive-changed' | 'restore-changed',
     message: string,
   ) {
     super(message)
@@ -125,6 +125,7 @@ function mapApplication(id: string, value: Record<string, unknown>): Application
     isArchived: value.isArchived === true,
     archivedAt: asIsoString(value.archivedAt) || null,
     archiveToken: typeof value.archiveToken === 'string' ? value.archiveToken : null,
+    restoreToken: typeof value.restoreToken === 'string' ? value.restoreToken : null,
     location: typeof value.location === 'string' ? value.location : '',
     date: asOptionalString(value.date),
     jobPostingUrl: asOptionalString(value.jobPostingUrl),
@@ -190,6 +191,7 @@ export async function createApplication(uid: string, input: ApplicationInput): P
     isArchived: false,
     archivedAt: null,
     archiveToken: null,
+    restoreToken: null,
     date: input.date || null,
     jobPostingUrl: input.jobPostingUrl || null,
     description: input.description || null,
@@ -244,7 +246,7 @@ export async function updateApplicationStage(
   })
 }
 
-export async function archiveApplication(uid: string, id: string): Promise<string> {
+export async function archiveApplication(uid: string, id: string, expectedRestoreToken?: string): Promise<string> {
   const database = getFirestore()
   const applicationRef = doc(getApplicationsCollection(uid), id)
   const archiveToken = crypto.randomUUID()
@@ -254,14 +256,19 @@ export async function archiveApplication(uid: string, id: string): Promise<strin
     if (!snapshot.exists()) {
       throw new ArchiveOperationError('application-not-found', 'This application could not be found. Refresh the board and try again.')
     }
-    if (snapshot.data().isArchived === true) {
+    const data = snapshot.data()
+    if (data.isArchived === true) {
       throw new ArchiveOperationError('already-archived', 'This application is already archived.')
+    }
+    if (expectedRestoreToken !== undefined && data.restoreToken !== expectedRestoreToken) {
+      throw new ArchiveOperationError('restore-changed', 'This application changed after it was restored. Refresh the board and try again.')
     }
 
     transaction.update(applicationRef, {
       isArchived: true,
       archivedAt: serverTimestamp(),
       archiveToken,
+      restoreToken: null,
       updatedAt: serverTimestamp(),
     })
   })
@@ -269,9 +276,10 @@ export async function archiveApplication(uid: string, id: string): Promise<strin
   return archiveToken
 }
 
-export async function restoreApplication(uid: string, id: string, expectedArchiveToken?: string): Promise<void> {
+export async function restoreApplication(uid: string, id: string, expectedArchiveToken?: string): Promise<string> {
   const database = getFirestore()
   const applicationRef = doc(getApplicationsCollection(uid), id)
+  const restoreToken = crypto.randomUUID()
 
   await runTransaction(database, async (transaction) => {
     const snapshot = await transaction.get(applicationRef)
@@ -291,9 +299,12 @@ export async function restoreApplication(uid: string, id: string, expectedArchiv
       isArchived: false,
       archivedAt: null,
       archiveToken: null,
+      restoreToken,
       updatedAt: serverTimestamp(),
     })
   })
+
+  return restoreToken
 }
 
 export async function permanentlyDeleteApplication(uid: string, id: string): Promise<void> {

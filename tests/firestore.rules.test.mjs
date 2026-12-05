@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
 import { deleteDoc, doc, getDoc, runTransaction, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore'
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing'
 
@@ -21,6 +22,7 @@ function applicationData(overrides = {}) {
     isArchived: false,
     archivedAt: null,
     archiveToken: null,
+    restoreToken: null,
     date: null,
     jobPostingUrl: null,
     description: null,
@@ -138,6 +140,9 @@ test('new applications must begin with valid active archive metadata', async (te
     isArchived: false,
     archivedAt: Timestamp.now(),
   })))
+  await assertFails(setDoc(application, applicationData({
+    restoreToken: 'forged-restore-operation',
+  })))
   await assertSucceeds(setDoc(application, applicationData()))
 })
 
@@ -212,11 +217,13 @@ test('owners can archive and restore without changing stage history', async (tes
       isArchived: false,
       archivedAt: null,
       archiveToken: null,
+      restoreToken: 'restore-operation-1',
       updatedAt: serverTimestamp(),
     })
   }))
   const restored = (await getDoc(application)).data()
-  if (restored.isArchived !== false || restored.archivedAt !== null || restored.archiveToken !== null) {
+  if (restored.isArchived !== false || restored.archivedAt !== null || restored.archiveToken !== null
+    || restored.restoreToken !== 'restore-operation-1') {
     throw new Error('Restoration did not clear archive metadata.')
   }
   if (!restored.createdAt.isEqual(before.createdAt)
@@ -230,6 +237,58 @@ test('owners can archive and restore without changing stage history', async (tes
     || !restored.noteEntries[0].editedAt.isEqual(noteEditedAt)) {
     throw new Error('Restoration changed application notes.')
   }
+
+  await assertSucceeds(runTransaction(alice, async (transaction) => {
+    const snapshot = await transaction.get(application)
+    if (!snapshot.exists() || snapshot.data().restoreToken !== 'restore-operation-1') {
+      throw new Error('The application changed after restoration.')
+    }
+    transaction.update(application, {
+      isArchived: true,
+      archivedAt: serverTimestamp(),
+      archiveToken: 'undo-archive-operation',
+      restoreToken: null,
+      updatedAt: serverTimestamp(),
+    })
+  }))
+  const undoArchived = (await getDoc(application)).data()
+  assertArchived(undoArchived)
+  if (undoArchived.restoreToken !== null
+    || undoArchived.stageHistory.length !== before.stageHistory.length
+    || undoArchived.noteEntries[0].id !== 'preserved-note') {
+    throw new Error('Undoing restoration changed application data.')
+  }
+
+  await assertSucceeds(runTransaction(alice, async (transaction) => {
+    const snapshot = await transaction.get(application)
+    if (!snapshot.exists() || snapshot.data().archiveToken !== 'undo-archive-operation') {
+      throw new Error('The application changed before it could be restored again.')
+    }
+    transaction.update(application, {
+      isArchived: false,
+      archivedAt: null,
+      archiveToken: null,
+      restoreToken: 'restore-operation-2',
+      updatedAt: serverTimestamp(),
+    })
+  }))
+  await assert.rejects(runTransaction(alice, async (transaction) => {
+    const snapshot = await transaction.get(application)
+    if (!snapshot.exists() || snapshot.data().restoreToken !== 'restore-operation-1') {
+      throw new Error('The application changed after the original restoration.')
+    }
+    transaction.update(application, {
+      isArchived: true,
+      archivedAt: serverTimestamp(),
+      archiveToken: 'stale-undo-archive',
+      restoreToken: null,
+      updatedAt: serverTimestamp(),
+    })
+  }), /The application changed after the original restoration/)
+  const afterStaleUndo = (await getDoc(application)).data()
+  if (afterStaleUndo.isArchived !== false || afterStaleUndo.restoreToken !== 'restore-operation-2') {
+    throw new Error('A stale restoration Undo changed the current application state.')
+  }
 })
 
 test('legacy applications without archive fields remain active and updatable', async (testEnvironment) => {
@@ -239,6 +298,7 @@ test('legacy applications without archive fields remain active and updatable', a
     delete legacy.isArchived
     delete legacy.archivedAt
     delete legacy.archiveToken
+    delete legacy.restoreToken
     await setDoc(doc(context.firestore(), applicationPath('alice')), legacy)
   })
 

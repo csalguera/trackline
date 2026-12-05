@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SetStateAction } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './components/Icon'
+import { BackendConnectionCheck } from './dev/BackendConnectionCheck'
 import { ApplicationEvents } from './components/ApplicationEvents'
 import { BoardManagementDialogs, type BoardManagementRequest } from './components/BoardManagementDialogs'
 import { useBoardConfiguration } from './hooks/useBoardConfiguration'
@@ -51,6 +52,7 @@ import {
 } from './utils/applicationEvents.mjs'
 import { getApplicationErrorMessage, getArchiveErrorMessage, getNoteErrorMessage } from './services/applicationService'
 import { getUserSettingsErrorMessage } from './services/userSettingsService'
+import { useFirebaseEmulators } from './lib/firebase'
 
 type UpcomingEventNavigation = {
   applicationId: string
@@ -820,6 +822,7 @@ function AuthenticatedApp({ user }: { user: User }) {
         }}
       />}
       {toast && <div className={toastIsError ? 'toast toast-error' : 'toast'}><span className="toast-check"><Icon name={toastIsError ? 'close' : 'check'} size={14} /></span><span className="toast-message">{toast}</span>{(undoApplication || undoAction) && <button className="toast-undo" disabled={isUndoing} onClick={() => void handleUndo()}>{isUndoing ? 'Undoing…' : 'Undo'}</button>}<button className="toast-dismiss" type="button" aria-label="Dismiss notification" title="Dismiss" onClick={dismissToast}><Icon name="close" size={17} /></button></div>}
+      {import.meta.env.DEV && useFirebaseEmulators && <BackendConnectionCheck />}
     </div>
   )
 }

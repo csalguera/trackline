@@ -27,6 +27,7 @@ The project is designed for students, recent graduates, career changers, and oth
 - [Features](#features)
 - [Technology Stack](#technology-stack)
 - [Getting Started](#getting-started)
+- [Cloud Functions and Local Emulators](#cloud-functions-and-local-emulators)
 - [Project Structure](#project-structure)
 - [Application Workflow](#application-workflow)
 - [Data Management and Persistence](#data-management-and-persistence)
@@ -89,11 +90,12 @@ The following interactions are user-interface demonstrations rather than integra
 | Tailwind CSS 4      | Tailwind theme and utility integration                                          |
 | `@tailwindcss/vite` | Tailwind CSS 4 Vite integration                                                 |
 | Firebase            | Authentication and Cloud Firestore using the modular JavaScript SDK            |
+| Firebase Functions  | TypeScript second-generation callable backend and local Functions emulator     |
 | `@firebase/rules-unit-testing` | Firestore security-rule tests against the Firebase Emulator Suite       |
 | Custom CSS          | Primary visual implementation, layout, responsive states, and component styling |
 | Oxlint              | JavaScript and React linting                                                    |
 
-No custom backend API or frontend UI framework is used. Cloud Firestore stores application records, embedded application notes, and archive state; events and preferences are not fully synchronized.
+The backend currently exposes one authenticated Firebase callable for connectivity verification; it does not read or write Firestore. Cloud Firestore stores application records, embedded application notes, and archive state; events and preferences are not fully synchronized.
 
 ## Getting Started
 
@@ -101,8 +103,10 @@ No custom backend API or frontend UI framework is used. Cloud Firestore stores a
 
 - npm
 - Node.js and npm capable of running Vite 8
+- Node.js 22 for the Cloud Functions runtime
+- Java 11 or later to run the Firebase Local Emulator Suite
 
-The repository does not currently pin a Node.js version or define an npm `engines` requirement.
+The root web-app package does not pin a Node.js version; `functions/package.json` declares Node.js 22 for the Cloud Functions runtime.
 
 ### Clone and install
 
@@ -110,6 +114,7 @@ The repository does not currently pin a Node.js version or define an npm `engine
 git clone <repository-url>
 cd final-project
 npm install
+npm install --prefix functions
 cp .env.example .env.local
 ```
 
@@ -146,18 +151,18 @@ Firebase Authentication uses browser-local persistence, so users remain signed i
 Deploy rules with the Firebase CLI after signing in and selecting your project:
 
 ```bash
-firebase login
-firebase deploy --only firestore:rules --project <your-firebase-project-id>
+npx firebase login
+npx firebase deploy --only firestore:rules --project <your-firebase-project-id>
 ```
 
 You can also copy `firestore.rules` into **Firestore Database → Rules** in the Firebase Console and publish them there. Rules are not deployed automatically.
 
 ### Test Firestore security rules
 
-The rules test suite uses the Firestore Emulator and does not access a production Firebase project. In one terminal, start the emulator:
+The rules test suite uses the Firestore Emulator and does not access a production Firebase project. Start the Firebase emulators:
 
 ```bash
-firebase emulators:start --only firestore --project demo-trackline
+npm run emulators
 ```
 
 In another terminal, run:
@@ -167,6 +172,56 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 npm run test:rules
 ```
 
 The tests cover authenticated ownership, unauthenticated access, cross-user access, immutable creation timestamps, valid stages, note count validation, archive-state transitions, legacy applications, and deletion restrictions.
+
+### Cloud Functions and Local Emulators
+
+The `functions/` package uses TypeScript, Firebase Functions v2 callable handlers, and the Node.js 22 runtime. The local Functions endpoint is configured for `us-central1`. The callable `verifyBackendConnection` requires Firebase Authentication and returns only `{ connected: true, authenticated: true }`; it accepts no meaningful client data and does not access Firestore.
+
+The project includes the Firebase CLI as a development dependency, so no global CLI installation is required. Install both packages after cloning:
+
+```bash
+npm install
+npm install --prefix functions
+```
+
+Opt in to the local emulator mode in the ignored `.env.local` file:
+
+```dotenv
+VITE_USE_FIREBASE_EMULATORS=true
+VITE_FIREBASE_EMULATOR_PROJECT_ID=demo-trackline
+```
+
+The remaining emulator host and port variables are listed in `.env.example` and default to loopback addresses (`127.0.0.1`) with the Auth, Firestore, and Functions ports `9099`, `8080`, and `5001`. Emulator mode uses the `demo-trackline` project ID and dummy web configuration, so it does not require the production Firebase web configuration. Only project IDs beginning with `demo-` and localhost emulator hosts are accepted. Emulator connections are enabled only in Vite development builds; production builds reject the opt-in flag.
+
+Use two terminals for manual frontend testing:
+
+```bash
+npm run emulators
+```
+
+This builds the Functions package, then starts the Auth, Firestore, and Functions emulators plus the Emulator Suite UI, all bound to `127.0.0.1`. In the second terminal:
+
+```bash
+npm run dev
+```
+
+Sign in through the local Google provider flow. The Auth emulator serves a simulated provider sign-in page and does not contact Google. After signing in, a small development-only **Local backend test** control appears; click **Test backend connection** to invoke the callable. It is not shown in production builds or when emulator mode is off. The Emulator Suite UI is available at `http://127.0.0.1:4000`.
+
+Automated checks are available through:
+
+```bash
+npm run functions:lint
+npm run functions:test
+npm run test:backend:emulator
+```
+
+`functions:test` covers authenticated and unauthenticated handler behavior. `test:backend:emulator` builds the function, starts isolated demo-project emulators for the test duration, verifies unauthenticated rejection, signs in a temporary emulator user, verifies the callable response, and verifies rejection again after sign-out. No live Firebase project is contacted.
+
+For future backend configuration, use typed parameters from `firebase-functions/params`; use `defineSecret` for credentials and bind each secret only to the functions that need it. Keep non-secret local overrides in ignored `functions/.env.local` or project-specific `.env.<project-id>` files. Local secret overrides belong in the ignored `functions/.secret.local` file. Never commit secrets, service-account keys, `.runtimeconfig.json`, or populated environment files. No secret is needed by the current callable.
+
+Starting emulators and building locally do not deploy Firebase resources or change billing. Deploying Cloud Functions to a Firebase project requires the Blaze (pay-as-you-go) plan; do not deploy or upgrade billing as part of local development. The active `.firebaserc` project alias remains unchanged, and emulator commands explicitly use `demo-trackline`.
+
+The Functions runtime options are intentionally modest: Node.js 22, 256 MiB memory, a 10-second timeout, at most two instances, and no minimum warm instances. These choices do not create resources until a deployment is explicitly performed.
 
 ### Start the development server
 
@@ -206,6 +261,12 @@ No formatting script is currently defined in `package.json`, and Oxfmt is not in
 
 ```text
 final-project/
+├── functions/
+│   ├── src/
+│   │   ├── index.ts
+│   │   └── verifyBackendConnection.ts
+│   ├── test/
+│   └── package.json
 ├── public/
 │   ├── favicon.svg
 │   └── icons.svg
@@ -215,6 +276,8 @@ final-project/
 │   │   └── auth-context.ts
 │   ├── lib/
 │   │   └── firebase.ts
+│   ├── dev/
+│   │   └── BackendConnectionCheck.tsx
 │   ├── assets/
 │   │   ├── hero.png
 │   │   ├── react.svg
@@ -256,9 +319,12 @@ final-project/
 - `src/App.tsx` — Application state, navigation, dashboard composition, dialogs, drawers, archive, and settings behaviors.
 - `src/contexts/AuthContext.tsx` and `src/hooks/useAuth.ts` — Firebase auth state, Google sign-in, and sign-out.
 - `src/hooks/useApplications.ts` and `src/services/applicationService.ts` — UID-scoped Firestore subscriptions, document creation, edits, and stage-history updates.
-- `src/lib/firebase.ts` — Validates Vite environment configuration and initializes the shared Firebase app, Authentication, and Firestore instances.
+- `src/lib/firebase.ts` — Validates Vite environment configuration and initializes the shared Firebase app, Authentication, Firestore, and Functions instances, with explicit development-only emulator connections.
+- `src/services/backendConnectionService.ts` — Typed client wrapper and safe error messages for the authenticated connectivity callable.
+- `src/dev/BackendConnectionCheck.tsx` — Manually invoked connectivity diagnostic shown only in development when emulator mode is enabled.
+- `functions/src/` — TypeScript Firebase Functions v2 handlers and one-time Admin SDK initialization.
 - `firestore.rules` — User-owned application authorization and document validation.
-- `firebase.json` — Firebase CLI mapping for rules deployment and local Firestore Emulator use.
+- `firebase.json` — Firebase CLI mapping for Firestore rules, Functions runtime, and loopback-only Auth, Firestore, Functions, and Emulator UI endpoints.
 - `src/components/` — Shared reusable presentation components. It currently contains the icon component.
 - `src/data/` — Seed applications and common time-zone values.
 - `src/hooks/` — Reusable hooks for menu dismissal and mobile board behavior.

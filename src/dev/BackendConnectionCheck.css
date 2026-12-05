@@ -1,0 +1,55 @@
+.backend-connection-check {
+  position: fixed;
+  z-index: 1000;
+  right: 16px;
+  bottom: 16px;
+  display: grid;
+  width: min(320px, calc(100vw - 32px));
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #dbe2ea;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgb(15 23 42 / 14%);
+  color: #1e293b;
+  font-size: 13px;
+}
+
+.backend-connection-check button {
+  justify-self: start;
+  padding: 7px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #1e293b;
+  font: inherit;
+  cursor: pointer;
+}
+
+.backend-connection-check button:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
+.backend-connection-check button:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.backend-connection-check button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.backend-connection-check-result {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: #475569;
+}
+
+.backend-connection-check-result.is-success {
+  color: #166534;
+}
+
+.backend-connection-check-result.is-error {
+  color: #b91c1c;
+}

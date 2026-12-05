@@ -13,6 +13,13 @@ dist-ssr
 *.local
 .env*
 !.env.example
+.firebase/
+firebase-debug.log
+ui-debug.log
+firestore-debug.log
+functions/lib/
+functions/.runtimeconfig.json
+functions/.secret.local
 
 # Editor directories and files
 .vscode/*

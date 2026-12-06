@@ -141,6 +141,16 @@ export function getStagesForColumn(configuration, columnId) {
     .sort((left, right) => left.name.localeCompare(right.name))
 }
 
+export function getColumnHeading(configuration, column, visibleStageIds) {
+  const stages = getStagesForColumn(configuration, column.id)
+    .filter((stage) => !visibleStageIds || visibleStageIds.has(stage.id))
+  return stages.length === 1 ? stages[0].name : `Stage ${column.order}`
+}
+
+export function getDefaultStageDestinationId(remainingStages) {
+  return remainingStages[0]?.id || ''
+}
+
 export function reindexBoardColumns(columns) {
   return columns.map((column, order) => ({ ...column, order }))
 }

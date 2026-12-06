@@ -4,6 +4,8 @@ import type { Application } from '../types/application'
 import type { BoardColumn, BoardConfiguration, HiringStage, StageColor } from '../types/board'
 import {
   createStageId,
+  getColumnHeading,
+  getDefaultStageDestinationId,
   getStagesForColumn,
   normalizeStageName,
   normalizeStageNameKey,
@@ -37,11 +39,6 @@ type Props = {
   onClose: () => void
   onSuccess: (message: string) => void
   onAddColumn: () => void
-}
-
-function getColumnHeading(configuration: BoardConfiguration, column: BoardColumn) {
-  const stages = getStagesForColumn(configuration, column.id)
-  return stages.length === 1 ? stages[0].name : `Stage ${column.order + 1}`
 }
 
 function appendNewStage(
@@ -372,7 +369,7 @@ function DeleteStageDialog({ stage, configuration, applications, uid, onCancel, 
 }) {
   const remaining = getStagesForColumn(configuration, stage.columnId).filter((candidate) => candidate.id !== stage.id)
   const affected = applications.filter((application) => application.stageId === stage.id)
-  const [destinationId, setDestinationId] = useState(remaining.length === 1 ? remaining[0].id : '')
+  const [destinationId, setDestinationId] = useState(() => getDefaultStageDestinationId(remaining))
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
 

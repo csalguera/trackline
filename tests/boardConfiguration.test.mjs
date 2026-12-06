@@ -3,6 +3,8 @@ import test from 'node:test'
 import {
   createDefaultBoardConfiguration,
   createStageId,
+  getColumnHeading,
+  getDefaultStageDestinationId,
   getStagesForColumn,
   normalizeStageName,
   validateBoardConfiguration,
@@ -45,4 +47,44 @@ test('configuration validation rejects invalid columns and changes to foundation
   }
   movedFoundation.stagesById.interested.columnId = 'column-applied'
   assert.throws(() => validateBoardConfiguration(movedFoundation), /dedicated foundational/)
+})
+
+test('generic stage headings use zero-based column positions regardless of stage count', () => {
+  const configuration = createDefaultBoardConfiguration()
+  const [interested, applied, phoneScreen, interview, offer] = configuration.columns
+
+  assert.deepEqual(
+    [interested, applied, phoneScreen, interview, offer].map((column) =>
+      getColumnHeading(configuration, column, new Set())),
+    ['Stage 0', 'Stage 1', 'Stage 2', 'Stage 3', 'Stage 4'],
+  )
+
+  configuration.stagesById['phone-screen-2'] = {
+    id: 'phone-screen-2',
+    name: 'Recruiter Call',
+    color: 'teal',
+    columnId: phoneScreen.id,
+    submitted: true,
+  }
+  configuration.stagesById['interview-2'] = {
+    id: 'interview-2',
+    name: 'Panel Interview',
+    color: 'cyan',
+    columnId: interview.id,
+    submitted: true,
+  }
+  assert.equal(getColumnHeading(configuration, phoneScreen), 'Stage 2')
+  assert.equal(getColumnHeading(configuration, interview), 'Stage 3')
+  assert.equal(getColumnHeading(configuration, interview, new Set(['interview'])), 'Interview')
+  assert.equal(getColumnHeading(configuration, phoneScreen, new Set(['phone-screen'])), 'Phone Screen')
+  delete configuration.stagesById['phone-screen-2']
+  assert.equal(getColumnHeading(configuration, phoneScreen, new Set()), 'Stage 2')
+  assert.equal(getColumnHeading(configuration, interview), 'Stage 3')
+})
+
+test('stage deletion has a valid default destination when no applications need reassignment', () => {
+  const remaining = [{ id: 'first-stage' }, { id: 'second-stage' }]
+
+  assert.equal(getDefaultStageDestinationId(remaining), 'first-stage')
+  assert.equal(getDefaultStageDestinationId([]), '')
 })

@@ -7,7 +7,7 @@ import { GoogleCalendarSettings } from './components/GoogleCalendarSettings'
 import { GoogleCalendarProvider } from './contexts/GoogleCalendarContext'
 import { BoardManagementDialogs, type BoardManagementRequest } from './components/BoardManagementDialogs'
 import { useBoardConfiguration } from './hooks/useBoardConfiguration'
-import { getStagesForColumn, getStageColorStyle } from './utils/boardConfiguration.mjs'
+import { getColumnHeading, getStagesForColumn, getStageColorStyle } from './utils/boardConfiguration.mjs'
 import { getBoardConfigurationErrorMessage } from './services/boardConfigurationService'
 import { commonTimeZones } from './data/timezones'
 import { useDismissibleMenu } from './hooks/useDismissibleMenu'
@@ -1302,7 +1302,7 @@ function Dashboard(props: DashboardProps) {
                 <span className="stage-dot" style={{ backgroundColor: selectedVisibleStages.length === 1 ? getStageColorStyle(selectedVisibleStages[0].color).color : '#64748b' }} />
                 <span className="stage-select-copy">
                   <select aria-label="Select hiring column" value={selectedColumnId} onChange={(event) => setSelectedColumnId(event.target.value)}>
-                    {columns.map((column) => <option key={column.id} value={column.id}>{getColumnHeadingForBoard(props.configuration, column, props.hiddenStageIds)}</option>)}
+                    {columns.map((column) => <option key={column.id} value={column.id}>{getColumnHeading(props.configuration, column, props.hiddenStageIds)}</option>)}
                   </select>
                   <small>{selectedColumnItems.length} {selectedColumnItems.length === 1 ? 'application' : 'applications'}</small>
                 </span>
@@ -1401,11 +1401,6 @@ function Dashboard(props: DashboardProps) {
   )
 }
 
-function getColumnHeadingForBoard(configuration: BoardConfiguration, column: BoardColumn, hiddenStageIds: Set<string>) {
-  const visible = getStagesForColumn(configuration, column.id).filter((stage) => !hiddenStageIds.has(stage.id))
-  return visible.length === 1 ? visible[0].name : `Stage ${column.order + 1}`
-}
-
 function KanbanColumn({ column, configuration, stages, visibleStageIds, items, cardView, onCardViewChange, stageCounts, hiddenCount, mobile, timeZone, onAdd, onDetails, onRequestMove, onChooseMoveColumn, onArchive, setDragged, onVisibilityChange, onBoardManagement }: {
   column: BoardColumn
   configuration: BoardConfiguration
@@ -1434,7 +1429,7 @@ function KanbanColumn({ column, configuration, stages, visibleStageIds, items, c
   const { menuRef: columnMenuRef, triggerRef: columnMenuTriggerRef } = useDismissibleMenu(columnMenu, () => setColumnMenu(false))
   const { menuRef: visibilityMenuRef, triggerRef: visibilityTriggerRef } = useDismissibleMenu(visibilityOpen, () => setVisibilityOpen(false))
   const visibleStages = stages.filter((stage) => visibleStageIds.has(stage.id))
-  const heading = visibleStages.length === 1 ? visibleStages[0].name : `Stage ${column.order + 1}`
+  const heading = getColumnHeading(configuration, column, visibleStageIds)
   const headingColor = visibleStages.length === 1 ? getStageColorStyle(visibleStages[0].color).color : '#64748b'
   const canFilterStages = stages.length > 1
   const visibleCount = visibleStages.length
@@ -1557,7 +1552,7 @@ function MoveStageDialog({ app, configuration, initialColumnId, onClose, onSelec
           onSelectColumn(column.id)
         }}>
           <span className="stage-dot" style={{ backgroundColor: stages.length === 1 ? getStageColorStyle(stages[0].color).color : '#64748b' }} />
-          <span><b>{getColumnHeadingForBoard(configuration, column, new Set())}</b><small>{stages.length} {stages.length === 1 ? 'stage' : 'stages'}</small></span>
+          <span><b>{getColumnHeading(configuration, column, new Set())}</b><small>{stages.length} {stages.length === 1 ? 'stage' : 'stages'}</small></span>
           <Icon name="chevron" />
         </button>
       })}
@@ -1914,7 +1909,7 @@ function ApplicationForm({ application, initialStage, configuration, stageOption
     <form onSubmit={(event) => void submit(event)}>
       <div className="dialog-header"><div><h2>{application ? 'Edit application' : 'Add application'}</h2><p>{application ? 'Update your opportunity details.' : 'Save the essentials now. You can add details anytime.'}</p></div><button className="icon-button" type="button" onClick={onClose} disabled={isSaving} aria-label="Close application form"><Icon name="close" /></button></div>
       {onQuick && <button className="import-banner" type="button" onClick={onQuick}><span><Icon name="sparkle" /></span><div><b>Save time with Quick Add</b><small>Paste a job posting URL and we'll fill in the details.</small></div><Icon name="chevron" /></button>}
-      <div className="form-grid"><label>Company name <span>*</span><input autoFocus required value={company} onChange={(event) => setCompany(event.target.value)} placeholder="e.g. Acme" /></label><label>Position title <span>*</span><input required value={role} onChange={(event) => setRole(event.target.value)} placeholder="e.g. Product Designer" /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="City, state, or Remote" /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label>{application ? <label>Current stage<input value={application.stage} readOnly /></label> : <label>Current stage<select value={stageId} onChange={(event) => setStageId(event.target.value)}>{configuration.columns.map((column) => <optgroup key={column.id} label={getColumnHeadingForBoard(configuration, column, new Set())}>{stageOptions.filter((stage) => stage.columnId === column.id).map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</optgroup>)}</select></label>}<label>Application date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} placeholder="Optional" /></label><label className="full">Job posting URL<input type="url" value={jobPostingUrl} onChange={(event) => setJobPostingUrl(event.target.value)} placeholder="https://..." /></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Paste the job description or add your own notes..." /></label></div>
+      <div className="form-grid"><label>Company name <span>*</span><input autoFocus required value={company} onChange={(event) => setCompany(event.target.value)} placeholder="e.g. Acme" /></label><label>Position title <span>*</span><input required value={role} onChange={(event) => setRole(event.target.value)} placeholder="e.g. Product Designer" /></label><label>Location<input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="City, state, or Remote" /></label><label>Employment type<select value={type} onChange={(event) => setType(event.target.value)}><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Internship</option></select></label>{application ? <label>Current stage<input value={application.stage} readOnly /></label> : <label>Current stage<select value={stageId} onChange={(event) => setStageId(event.target.value)}>{configuration.columns.map((column) => <optgroup key={column.id} label={getColumnHeading(configuration, column, new Set())}>{stageOptions.filter((stage) => stage.columnId === column.id).map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</optgroup>)}</select></label>}<label>Application date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label><label>Compensation<input value={salary} onChange={(event) => setSalary(event.target.value)} placeholder="Optional" /></label><label className="full">Job posting URL<input type="url" value={jobPostingUrl} onChange={(event) => setJobPostingUrl(event.target.value)} placeholder="https://..." /></label><label className="full">Job description<textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Paste the job description or add your own notes..." /></label></div>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-footer"><button className="secondary-button" type="button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={isSaving}>{isSaving ? 'Saving…' : application ? 'Save changes' : 'Add application'}</button></div>
     </form>
@@ -2172,7 +2167,7 @@ function Settings({ user, applications, configuration, preferences, effectiveTim
               const stages = getStagesForColumn(configuration, column.id)
               const stageIds = new Set(stages.map((stage) => stage.id))
               const count = applications.filter((app) => stageIds.has(app.stageId)).length
-              return <div key={column.id}><span className="column-order-number">{column.order + 1}</span><b>{getColumnHeadingForBoard(configuration, column, new Set())}</b><small>{stages.map((stage) => stage.name).join(', ')} · {count} {count === 1 ? 'application' : 'applications'}</small></div>
+              return <div key={column.id}><span className="column-order-number">{column.order + 1}</span><b>{getColumnHeading(configuration, column, new Set())}</b><small>{stages.map((stage) => stage.name).join(', ')} · {count} {count === 1 ? 'application' : 'applications'}</small></div>
             })}</div>
           </section>
           <section className="settings-card" id="appearance">

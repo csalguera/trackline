@@ -31,3 +31,7 @@ functions/.secret.local
 *.njsproj
 *.sln
 *.sw?
+
+# AI agent development tooling
+.agents/
+skills-lock.json

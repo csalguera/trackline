@@ -2,6 +2,8 @@
 
 Trackline is a responsive web application for organizing and monitoring job applications. It gives users a single workspace for recording opportunities, moving applications through hiring stages, keeping notes, reviewing application history, and maintaining daily search goals.
 
+## **Live Demo:** [Trackline](https://trackline-eosin.vercel.app/)
+
 The project is designed for students, recent graduates, career changers, and others managing multiple applications across a changing job search. It provides a practical alternative to spreadsheets or disconnected documents by presenting the job-search process in a focused Kanban-style interface.
 
 ## Screenshots
@@ -26,8 +28,9 @@ The project is designed for students, recent graduates, career changers, and oth
 
 - [Features](#features)
 - [Technology Stack](#technology-stack)
+- [Production Deployment](#production-deployment)
 - [Getting Started](#getting-started)
-- [Cloud Functions and Local Emulators](#cloud-functions-and-local-emulators)
+- [Development-only Cloud Functions and Local Emulators](#development-only-cloud-functions-and-local-emulators)
 - [Project Structure](#project-structure)
 - [Application Workflow](#application-workflow)
 - [Data Management and Persistence](#data-management-and-persistence)
@@ -38,44 +41,22 @@ The project is designed for students, recent graduates, career changers, and oth
 
 ## Features
 
-### Implemented application features
+### MVP features
 
-- **Google authentication** — Firebase Authentication supports Google sign-in and account creation, persists sessions across browser restarts, and protects authenticated views.
-- **Account-aware profile** — The sidebar, mobile navigation, and profile settings display the signed-in Google account's name, email, and photo when available.
-- **Cloud application storage** — Applications are loaded and synchronized through a Firestore subcollection owned by the signed-in Firebase UID.
-- **Application editing** — Company, position, location, employment type, application date, compensation, job URL, and description can be updated without replacing stage history or other metadata.
-- **Persisted stage movement** — Hiring-stage changes, backward-move corrections, and stage history are stored together on the application document.
-- **Per-account preferences** — Daily goal, time-zone, and card-view preferences are stored in the signed-in user's Firestore settings document.
-- **Kanban application board** — Applications are grouped by hiring stage, including Interested, Applied, Phone Screen, Assessment, Interview, Final Interview, and Offer.
-- **Application creation** — Users can add an application manually with company, role, location, employment type, stage, and related fields.
-- **Application details** — Application cards open a detail drawer with overview, notes, timeline, and events views.
-- **Desktop stage movement** — Applications can be moved between columns through drag-and-drop or the stage controls.
-- **Mobile stage navigation** — Small screens present one hiring stage at a time with a stage selector and previous/next controls.
-- **Backward move confirmation** — Moving an application backward in the hiring process prompts the user before later stage history is removed.
-- **Stage history** — The Timeline view records and displays stage changes and application creation activity.
-- **Timeline stage removal** — Individual timeline entries can be removed when more than one stage remains.
-- **Persistent application notes** — Authenticated users can create, edit, and delete structured notes stored with their application in Firestore. Notes retain their original creation time and show the last-edited time when applicable.
-- **Search** — The board searches companies, roles, and locations.
-- **Hiring-stage filtering** — The board filter menu limits visible applications to a selected stage.
-- **Persistent archiving and restoration** — Applications can be archived to Firestore and restored to their unchanged hiring stage across sessions and devices.
-- **Archive management** — Archived applications are searchable, sortable by archive date, restorable individually or in bulk, and can be permanently deleted after confirmation.
-- **Daily goals** — Users can enable a daily application target and view progress against a hard-coded demonstration progress count.
-- **Persistent application events** — Interviews, assessments, follow-ups, and other events are stored in Firestore with date, time-zone, location, and notes.
-- **Manual Google Calendar export** — Users can optionally export individual events to a dedicated Trackline calendar, update or remove an export, and open it in Google Calendar. Exports never synchronize automatically.
-- **Time-zone preferences** — The application detects the browser time zone and allows the preference to be saved locally.
-- **Settings page** — Settings include profile information, Google Calendar connection controls, daily goals, hiring-stage presentation, and appearance controls.
-- **Responsive navigation** — The desktop sidebar becomes a fixed mobile header and drawer-style navigation on smaller screens.
-- **Local feedback** — Toast notifications provide feedback for stage changes, notes, archiving, restoration, and settings actions.
-- **Keyboard and accessibility behavior** — The interface uses semantic buttons and form controls, focus indicators, dialog labels, and Escape/outside-click dismissal for menus.
+- **Firebase Google authentication** — Sign in with Google, persist the session, switch Google accounts, and sign out.
+- **Firestore-backed workspace** — Applications, notes, stage timelines, archives, preferences, and events are scoped to the signed-in Firebase account.
+- **Custom hiring board** — New boards start with Interested, Applied, Phone Screen, Interview, and Offer. Users can add, edit, and delete stages, and add, reorder, and delete columns. Interested and Applied remain foundational columns. Existing legacy boards may retain Assessment and Final Interview.
+- **Stage history** — Moving forward or backward updates the current stage and appends to the timeline; backward movement does not discard later history. Timeline entries can also be explicitly removed.
+- **Application management** — Create and edit application details, search and filter the board, and move applications by drag-and-drop or stage controls.
+- **Persistent card layouts** — Choose detailed or compact cards; the selection is saved to Firestore.
+- **Reactive daily goals** — Configure a target and see progress update from eligible applications submitted today.
+- **Notes and archives** — Create, edit, and delete timestamped notes. Archive, restore, and permanently delete archived applications with their associated event data.
+- **Persistent events and Upcoming** — Store interviews, assessments, follow-ups, and other events in Firestore. The Upcoming widget reacts to event updates and shows the next relevant events.
+- **Manual Google Calendar actions** — Optionally export an event, update or remove its copy, open it in Google Calendar, and re-export it after removal. Changes are never synchronized automatically.
+- **Persistent preferences** — Daily goal, time zone, and card view are saved per account.
+- **Responsive, accessible interface** — Desktop, tablet, and mobile layouts with keyboard-operable controls and dialogs.
 
-### Prototype-only or incomplete functionality
-
-The following interactions are user-interface demonstrations rather than complete management features:
-
-- Quick Add validates a URL and simulates a one-second import, then presents fixed demonstration application data.
-- Daily Goal progress is not currently calculated from applications created during the current day.
-- Application overview editing now saves the supported application fields, and a provided job posting URL can be opened. Job descriptions are shown in full rather than fetched from a URL.
-- Dark appearance and hiring-stage reorder/rename/add controls are demonstrations rather than saved preferences.
+Quick Add is currently a demonstration flow; extracting application details from job-posting URLs remains future work. Dark mode is also not yet a complete persisted theme.
 
 ## Technology Stack
 
@@ -88,12 +69,17 @@ The following interactions are user-interface demonstrations rather than complet
 | Tailwind CSS 4      | Tailwind theme and utility integration                                          |
 | `@tailwindcss/vite` | Tailwind CSS 4 Vite integration                                                 |
 | Firebase            | Authentication and Cloud Firestore using the modular JavaScript SDK            |
-| Firebase Functions  | TypeScript second-generation callable backend and local Functions emulator     |
+| Firebase Functions  | Development-only TypeScript callable and local Functions emulator              |
+| Vercel              | Production frontend hosting with automatic GitHub deployments                  |
 | `@firebase/rules-unit-testing` | Firestore security-rule tests against the Firebase Emulator Suite       |
 | Custom CSS          | Primary visual implementation, layout, responsive states, and component styling |
 | Oxlint              | JavaScript and React linting                                                    |
 
-The backend currently exposes one authenticated Firebase callable for connectivity verification; it does not read or write Firestore. Cloud Firestore stores application records, embedded application notes, archive state, application events, preferences, and Google Calendar linkage metadata.
+Firebase Authentication and Cloud Firestore provide the production backend. The Functions package contains a local connectivity-test callable; it does not read or write Firestore.
+
+## Production Deployment
+
+The production frontend is hosted at [trackline-eosin.vercel.app](https://trackline-eosin.vercel.app/). GitHub-connected Vercel deployments publish repository updates automatically. Firebase Authentication handles sign-in, and Cloud Firestore stores account data; Firebase Hosting is not the production frontend host. Cloud Functions remain development-only and are not deployed.
 
 ## Getting Started
 
@@ -123,7 +109,7 @@ Replace `<repository-url>` with the repository's GitHub or source-control URL.
 1. Create a Firebase project in the [Firebase Console](https://console.firebase.google.com/).
 2. In **Project settings**, register a **Web app** and copy its Firebase web configuration. These values identify the Firebase project; do not use Admin SDK credentials or service-account private keys in the browser app.
 3. In **Authentication → Sign-in method**, enable **Google** and choose the project support email.
-4. In **Authentication → Settings → Authorized domains**, ensure `localhost` and the domain used for deployment are listed.
+4. In **Authentication → Settings → Authorized domains**, add `localhost` and `trackline-eosin.vercel.app`. Add any Vercel preview hostname individually if you need to test authentication on that preview.
 5. Add the web app configuration values to `.env.local`, created from `.env.example`:
 
    ```dotenv
@@ -140,6 +126,8 @@ Replace `<repository-url>` with the repository's GitHub or source-control URL.
 6. Restart the Vite development server after changing environment variables.
 
 Firebase Authentication uses browser-local persistence, so users remain signed in across refreshes and browser restarts until they sign out. The app waits for Firebase to resolve the saved session before showing either the landing screen or authenticated workspace.
+
+For production, configure the same `VITE_FIREBASE_*` values and, if enabling Calendar, `VITE_GOOGLE_CALENDAR_CLIENT_ID` in the Vercel project's environment variables, then redeploy.
 
 ### Enable Cloud Firestore
 
@@ -180,7 +168,7 @@ Google Calendar is optional and uses Google Identity Services' browser token flo
 2. Configure the Google Auth Platform consent screen and add these scopes:
    - `openid` and `email` are used only to verify that the authorized Google account matches the Google account linked to the signed-in Firebase user.
    - `https://www.googleapis.com/auth/calendar.app.created` permits Trackline to create a dedicated calendar and manage events on calendars created by this application. Trackline does not request access to the user's other calendars.
-3. Create an OAuth client ID for a **Web application** and add the app's local and deployed origins under **Authorized JavaScript origins**. For local Vite development, include `http://localhost:5173` (and any other local host/port actually used). If the consent screen is in testing mode, add the test accounts.
+3. Create an OAuth client ID for a **Web application** and add these origins under **Authorized JavaScript origins**: `http://localhost:5173` for local Vite development and `https://trackline-eosin.vercel.app` for production. Add any preview origin individually if needed. If the consent screen is in testing mode, add the test accounts. This browser token flow does not use a redirect URI.
 4. Put the client ID (not a client secret) in `.env.local`:
 
    ```dotenv
@@ -193,11 +181,9 @@ If the deployment uses a restrictive Content Security Policy, allow Google Ident
 
 Access tokens are kept only in memory and are discarded on expiry, disconnect, sign-out, or account change. Calendar event export is opt-in per new event or an explicit action on an existing event. Event edits are not sent automatically; use **Update Google Calendar** when desired. Removing an exported copy is also a separate action. Deleting a local event leaves its Google Calendar copy untouched and the app warns about this before deletion. Disconnecting does not delete already exported calendar events.
 
-The integration was not verified against a live Google OAuth client or Calendar account as part of local implementation; complete the interactive consent and event-flow checks in a configured environment.
+### Development-only Cloud Functions and Local Emulators
 
-### Cloud Functions and Local Emulators
-
-The `functions/` package uses TypeScript, Firebase Functions v2 callable handlers, and the Node.js 22 runtime. The local Functions endpoint is configured for `us-central1`. The callable `verifyBackendConnection` requires Firebase Authentication and returns only `{ connected: true, authenticated: true }`; it accepts no meaningful client data and does not access Firestore.
+Cloud Functions are not deployed and are not part of the production request path. The `functions/` package is for local development and uses TypeScript, Firebase Functions v2 callable handlers, and the Node.js 22 runtime. The local Functions endpoint is configured for `us-central1`. The callable `verifyBackendConnection` requires Firebase Authentication and returns only `{ connected: true, authenticated: true }`; it accepts no meaningful client data and does not access Firestore.
 
 The project includes the Firebase CLI as a development dependency, so no global CLI installation is required. Install both packages after cloning:
 
@@ -277,7 +263,7 @@ npm run preview
 
 Run this after a successful production build to serve the generated output locally.
 
-No formatting script is currently defined in `package.json`, and Oxfmt is not installed. The available npm scripts are `dev`, `build`, `lint`, and `preview`.
+No formatting script is currently defined. See `package.json` for the available build, lint, test, emulator, and preview scripts.
 
 ## Project Structure
 
@@ -295,34 +281,38 @@ final-project/
 ├── src/
 │   ├── contexts/
 │   │   ├── AuthContext.tsx
-│   │   └── auth-context.ts
-│   ├── lib/
-│   │   └── firebase.ts
-│   ├── dev/
-│   │   └── BackendConnectionCheck.tsx
-│   ├── assets/
-│   │   ├── hero.png
-│   │   ├── react.svg
-│   │   └── vite.svg
+│   │   └── GoogleCalendarContext.tsx
 │   ├── components/
+│   │   ├── ApplicationEvents.tsx
+│   │   ├── BoardManagementDialogs.tsx
+│   │   ├── GoogleCalendarSettings.tsx
 │   │   └── Icon.tsx
 │   ├── data/
-│   │   ├── prototype.ts
+│   │   ├── stages.mjs
 │   │   └── timezones.ts
 │   ├── hooks/
 │   │   ├── useAuth.ts
 │   │   ├── useApplications.ts
-│   │   ├── useDismissibleMenu.ts
-│   │   └── useSingleColumnBoard.ts
+│   │   ├── useBoardConfiguration.ts
+│   │   ├── useUpcomingApplicationEvents.ts
+│   │   └── useUserSettings.ts
+│   ├── lib/
+│   │   └── firebase.ts
 │   ├── services/
-│   │   └── applicationService.ts
+│   │   ├── applicationEventService.ts
+│   │   ├── applicationService.ts
+│   │   ├── boardConfigurationService.ts
+│   │   ├── googleCalendarApi.ts
+│   │   └── userSettingsService.ts
 │   ├── types/
-│   │   └── application.ts
+│   │   ├── application.ts
+│   │   ├── applicationEvent.ts
+│   │   ├── board.ts
+│   │   └── userSettings.ts
 │   ├── utils/
-│   │   ├── applications.ts
-│   │   └── format.ts
+│   │   ├── applicationGoal.mjs
+│   │   └── boardConfiguration.mjs
 │   ├── App.tsx
-│   ├── App.css
 │   ├── index.css
 │   └── main.tsx
 ├── index.html
@@ -330,62 +320,47 @@ final-project/
 ├── firestore.rules
 ├── package.json
 ├── package-lock.json
-├── tsconfig.json
-├── tsconfig.app.json
-├── tsconfig.node.json
+├── README.md
 └── vite.config.ts
 ```
 
 ### Main directories
 
-- `src/App.tsx` — Application state, navigation, dashboard composition, dialogs, drawers, archive, and settings behaviors.
-- `src/contexts/AuthContext.tsx` and `src/hooks/useAuth.ts` — Firebase auth state, Google sign-in, and sign-out.
-- `src/hooks/useApplications.ts` and `src/services/applicationService.ts` — UID-scoped Firestore subscriptions, document creation, edits, and stage-history updates.
-- `src/lib/firebase.ts` — Validates Vite environment configuration and initializes the shared Firebase app, Authentication, Firestore, and Functions instances, with explicit development-only emulator connections.
-- `src/services/backendConnectionService.ts` — Typed client wrapper and safe error messages for the authenticated connectivity callable.
-- `src/dev/BackendConnectionCheck.tsx` — Manually invoked connectivity diagnostic shown only in development when emulator mode is enabled.
-- `functions/src/` — TypeScript Firebase Functions v2 handlers and one-time Admin SDK initialization.
-- `firestore.rules` — User-owned application authorization and document validation.
-- `firebase.json` — Firebase CLI mapping for Firestore rules, Functions runtime, and loopback-only Auth, Firestore, Functions, and Emulator UI endpoints.
-- `src/components/` — Shared reusable presentation components. It currently contains the icon component.
-- `src/data/` — Seed applications and common time-zone values.
-- `src/hooks/` — Reusable hooks for menu dismissal and mobile board behavior.
-- `src/types/` — Shared TypeScript types for applications, stages, notes, pages, and modals.
-- `src/utils/` — Application hydration/persistence helpers and date and time-zone formatting.
-- `src/index.css` — Tailwind entry point and the custom visual system for the application.
-- `public/` — Static assets served directly by Vite.
-- `vite.config.ts` — React and Tailwind CSS 4 Vite plugins.
+- `src/App.tsx` — Dashboard, application workflows, Upcoming widget, archive, and settings composition.
+- `src/contexts/` and `src/hooks/` — Firebase authentication, Calendar authorization, and reactive Firestore subscriptions.
+- `src/components/` — Event management, board configuration dialogs, Calendar settings, and shared UI.
+- `src/services/` — Firestore application, board, event, and preference operations plus Google Calendar API calls.
+- `src/utils/` and `src/types/` — Board rules, daily-goal calculations, shared data types, and formatting helpers.
+- `src/lib/firebase.ts` — Initializes Firebase Authentication, Firestore, and the development-only Functions client.
+- `functions/src/` — Local Firebase Functions v2 connectivity handler.
+- `firestore.rules` — Owner-scoped Firestore authorization and document validation.
+- `firebase.json` — Local Firebase Emulator Suite and rules configuration.
+- `public/` — Static assets served by the Vite/Vercel frontend.
 
 Most application-specific UI remains consolidated in `src/App.tsx`. Supporting types, data, hooks, formatting, and icon definitions have been separated into the directories above.
 
 ## Application Workflow
 
-1. **Review the board** — Applications are displayed as cards inside their current hiring-stage columns.
-2. **Search or filter** — Search by company, role, or location, or filter the board by hiring stage.
-3. **Add an application** — Use the Add application dialog for manual entry, or open the prototype Quick Add flow for simulated URL import.
-4. **Update progress** — Move an application by drag-and-drop on desktop or by changing its stage in the application controls.
-5. **Open application details** — Review the overview, add or edit notes, inspect stage history, and open the event form.
-6. **Record context** — Use notes for recruiter conversations, preparation, assessments, interviews, or follow-up details.
-7. **Archive inactive opportunities** — Archive applications persistently, restore them to the same stage, or permanently delete them from the Archive page.
-8. **Configure preferences** — Adjust the daily goal and time zone through Settings.
+1. **Sign in** — Use Google authentication; switch accounts from the profile menu when needed.
+2. **Configure the board** — New boards start with Interested, Applied, Phone Screen, Interview, and Offer. Add or manage stages and columns from the board controls.
+3. **Add and find applications** — Create applications manually, then search or filter by company, role, location, or stage. Quick Add URL extraction is a future enhancement.
+4. **Update progress** — Move applications by drag-and-drop or stage controls. Backward moves preserve existing timeline entries and append the new transition.
+5. **Review details** — Manage notes, stage history, and persistent events from the application details drawer.
+6. **Plan upcoming events** — The Upcoming widget updates from event changes. Export, update, remove, open, or re-export a Google Calendar copy explicitly.
+7. **Manage inactive opportunities** — Archive and restore applications across sessions, or permanently delete archived records.
+8. **Set preferences** — Configure daily goals, time zone, and persistent detailed or compact card views.
 
 ## Data Management and Persistence
 
-Trackline uses Firebase Authentication for identity and Cloud Firestore for application records. Application documents are stored at `users/{uid}/applications/{applicationId}` and the Firestore listener is the source of truth for the board.
+Firebase Authentication provides account identity, while Firestore is the source of truth for each signed-in user's workspace.
 
-- Firestore document IDs are the canonical application IDs. Documents include a stable `stageId` alongside the existing display label, a date-only `date` string, Timestamp-valued stage history, and server-generated `createdAt`/`updatedAt` metadata.
-- Applications created by the current client include `isArchived: false`, `archivedAt: null`, and `archiveToken: null`. Legacy documents without these fields are treated as active. `archiveToken` is an opaque per-archive operation identifier used to prevent a stale Undo action from restoring a later archive operation.
-- Archiving/restoration updates only archive metadata and `updatedAt`; the hiring stage, stage history, application ID, notes, and other application fields are retained. `archivedAt` and `updatedAt` are server-generated Firestore Timestamps. Permanent deletion is only exposed for archived applications and deletes the application document and its event subcollection; notes and stage history are stored inline.
-- Firestore rules deny unauthenticated access, enforce UID ownership, validate required application fields and stages, preserve original creation timestamps, require the note count to match the embedded note collection, limit each collection to 100 notes, validate archive metadata and server timestamps, and allow deletion only for archived documents.
-- Notes are stored in the application's existing `noteEntries` array at `users/{uid}/applications/{applicationId}`. Each entry has a stable `id`, optional `title`, required `body`, `createdAt` Firestore Timestamp, and nullable `editedAt` Firestore Timestamp. The `notes` field is maintained as the collection count and derived from the collection when applications are loaded.
-- Creating, editing, and deleting notes runs a Firestore transaction against the owning application document. Only note fields, the note count, and the application's `updatedAt` are written; concurrent changes to the document are retried by Firestore. Note timestamps are client-generated Firestore Timestamps because server timestamp transforms cannot be used inside embedded array entries; application `updatedAt` continues using a server timestamp.
-- Firestore Security Rules enforce ownership, note-count consistency, and the collection-size limit. Rules do not validate each embedded note's individual fields; the client validates required body text and the 120-character title / 5,000-character body limits. Deploy the updated rules with the Firebase CLI command below before using persistent notes.
-- Preferences are stored at `users/{uid}/settings/preferences` and protected by owner-only Firestore rules.
-- Existing unscoped prototype application data is left untouched and is not imported into Firestore.
-- Archive state is stored on the application document, so it synchronizes across sessions and devices. Restoration returns the same application document to its existing stage. Permanent deletion removes only the selected archived document and associated event subcollection documents.
-- Daily goal progress and appearance settings remain incomplete; Calendar integration metadata and application events are stored in Firestore.
-- Google Calendar connection metadata is stored at `users/{uid}/settings/googleCalendar`; browser access tokens are never persisted.
-- Applications, application events, preferences, and archive changes synchronize between devices when signed into the same Firebase account. Google access tokens are not stored.
+- Applications live at `users/{uid}/applications/{applicationId}`. Stable document IDs, stage IDs, timestamps, archive state, and stage history persist across refreshes and devices. Stage moves append history, including backward moves; they do not automatically erase earlier entries.
+- Custom columns and stages are stored at `users/{uid}/settings/board`. Adding, editing, deleting, and reordering board items persist to Firestore. Deleting a stage reassigns affected applications to a remaining stage in the same column while preserving notes, events, metadata, and archive status.
+- Notes are stored with their application; events are stored in `users/{uid}/applications/{applicationId}/events/{eventId}`. Firestore subscriptions keep applications, event lists, and the Upcoming widget reactive.
+- Archive metadata remains on the application document. Restore returns the same application to its stage; permanent deletion is limited to archived applications and removes their event subcollection.
+- Preferences at `users/{uid}/settings/preferences` include the daily goal, time zone, and card view. Goal progress is derived from submitted applications dated today in the selected time zone and refreshes as application or preference data changes.
+- Google Calendar settings are stored at `users/{uid}/settings/googleCalendar`; event documents retain validated Calendar linkage metadata. OAuth access tokens remain in memory and are never written to Firestore. Export, update, removal, and re-export are explicit user actions.
+- Firestore rules enforce account ownership and validate application, board, preference, event, and Calendar metadata. Deploy the repository's rules to the Firebase project before using Firestore features.
 
 Clearing browser site data does not delete Firestore application records, events, or preferences.
 
@@ -402,26 +377,22 @@ The interface uses desktop, tablet, and mobile CSS breakpoints:
 
 ## Development Status
 
-Trackline is an active university final-project implementation. Google authentication, Firestore-backed application records and events, persisted stage movement, structured application notes, archive management, and optional manual Google Calendar exports are implemented. Daily goal progress and several settings remain demonstration-only or browser-local.
+Trackline's MVP is deployed at [trackline-eosin.vercel.app](https://trackline-eosin.vercel.app/), with automatic Vercel deployments connected to GitHub. Firebase Authentication and Firestore provide the production backend. The deployed MVP includes account switching, persistent applications and notes, customizable boards, non-destructive stage history, archives, preferences, events, reactive goals and Upcoming events, and optional manual Google Calendar actions.
 
-The Firebase project must have Authentication and Firestore configured, and the security rules must be deployed before cloud application management works.
+The Firebase project must have Google Authentication enabled, Firestore configured, and the repository's security rules deployed. Google Calendar is optional and also requires its API, OAuth client, and Vercel environment variable to be configured.
 
 ## Roadmap
 
-- [x] Add real authentication and Google sign-in.
-- [x] Persist job applications and stage movements in Cloud Firestore.
-- [x] Persist structured application notes in Cloud Firestore.
-- [x] Add optional, explicit Google Calendar export, update, and removal actions for application events.
-- [ ] Replace simulated URL import with reviewed job-posting data extraction.
-- [x] Add application editing for supported job details.
-- [x] Persist application archiving and restoration in Cloud Firestore.
-- [x] Permanently delete archived applications with ownership and archive-state checks.
-- [ ] Implement custom stage creation, reordering, and renaming.
-- [ ] Derive daily goal progress from persisted user actions.
-- [x] Persist application-level event state and time-zone-aware schedules in Firestore.
-- [ ] Expand automated tests for state transitions and persistence.
-- [ ] Continue accessibility improvements, including dialog focus management and complete keyboard workflows.
-- [ ] Add a browser extension or listing-capture workflow for faster application entry.
+- [x] Deploy the production frontend on Vercel with GitHub-connected deployments.
+- [x] Add Firebase Google authentication, account switching, and account-scoped Firestore data.
+- [x] Persist applications, notes, stage histories, archives, board configuration, preferences, and events.
+- [x] Support customizable hiring stages and columns, detailed/compact cards, and reactive daily goals.
+- [x] Add the reactive Upcoming widget and optional manual Calendar export, update, removal, and re-export.
+- [ ] Extract application details from job-posting URLs in Quick Add.
+- [ ] Add browser-extension or listing-capture support for faster application entry.
+- [ ] Consider optional automatic Calendar synchronization.
+- [ ] Complete the dark-mode theme and continue accessibility improvements.
+- [ ] Expand automated coverage for end-to-end account and persistence flows.
 
 ## Academic Context
 

@@ -41,12 +41,14 @@ test('an ambiguous insert conflict only updates an existing event with Trackline
     if (init.method === 'GET') {
       return new Response(JSON.stringify({
         id: resource.id,
+        status: 'confirmed',
         etag: '"calendar-v1"',
         extendedProperties: { private: { tracklineKey: resource.id } },
       }))
     }
     return new Response(JSON.stringify({
       id: resource.id,
+      status: 'confirmed',
       htmlLink: 'https://calendar.google.com/calendar/event?eid=example',
       extendedProperties: { private: { tracklineKey: resource.id } },
     }))
@@ -61,6 +63,104 @@ test('an ambiguous insert conflict only updates an existing event with Trackline
   }
 })
 
+test('a cancelled Trackline event is restored with the latest details before it can be linked', async () => {
+  const originalFetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), method: init.method, headers: init.headers, body: init.body })
+    if (init.method === 'POST') return new Response('{}', { status: 409 })
+    if (init.method === 'GET') {
+      return new Response(JSON.stringify({
+        id: resource.id,
+        status: 'cancelled',
+        etag: '"calendar-v1"',
+        extendedProperties: { private: { tracklineKey: resource.id } },
+      }))
+    }
+    return new Response(JSON.stringify({
+      id: resource.id,
+      status: 'confirmed',
+      htmlLink: 'https://calendar.google.com/calendar/event?eid=restored',
+      extendedProperties: { private: { tracklineKey: resource.id } },
+    }))
+  }
+  try {
+    const event = await insertOrUpdateManagedGoogleCalendarEvent(
+      'test-access-token',
+      'calendar@example.com',
+      { ...resource, summary: 'Updated interview details' },
+    )
+    assert.equal(event.status, 'confirmed')
+    assert.deepEqual(requests.map(({ method }) => method), ['POST', 'GET', 'PATCH'])
+    assert.equal(JSON.parse(requests[2].body).status, 'confirmed')
+    assert.equal(JSON.parse(requests[2].body).summary, 'Updated interview details')
+    assert.equal(requests[2].headers['If-Match'], '"calendar-v1"')
+  } finally { globalThis.fetch = originalFetch }
+})
+
+test('a cancelled event that remains inactive after restoration is not returned as success', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_url, init) => init.method === 'POST'
+    ? new Response('{}', { status: 409 })
+    : init.method === 'GET'
+      ? new Response(JSON.stringify({
+          id: resource.id,
+          status: 'cancelled',
+          extendedProperties: { private: { tracklineKey: resource.id } },
+        }))
+      : new Response(JSON.stringify({
+          id: resource.id,
+          status: 'cancelled',
+          extendedProperties: { private: { tracklineKey: resource.id } },
+        }))
+  try {
+    await assert.rejects(
+      insertOrUpdateManagedGoogleCalendarEvent('test-access-token', 'calendar@example.com', resource),
+      /did not confirm restoration/,
+    )
+  } finally { globalThis.fetch = originalFetch }
+})
+
+test('a rejected cancellation restoration preserves the Calendar API error', async () => {
+  const originalFetch = globalThis.fetch
+  const methods = []
+  globalThis.fetch = async (_url, init) => {
+    methods.push(init.method)
+    if (init.method === 'POST') return new Response('{}', { status: 409 })
+    if (init.method === 'GET') {
+      return new Response(JSON.stringify({
+        id: resource.id,
+        status: 'cancelled',
+        extendedProperties: { private: { tracklineKey: resource.id } },
+      }))
+    }
+    return new Response('{}', { status: 400 })
+  }
+  try {
+    await assert.rejects(
+      insertOrUpdateManagedGoogleCalendarEvent('test-access-token', 'calendar@example.com', resource),
+      (error) => error instanceof GoogleCalendarApiError && error.kind === 'request',
+    )
+    assert.deepEqual(methods, ['POST', 'GET', 'PATCH'])
+  } finally { globalThis.fetch = originalFetch }
+})
+
+test('an event without a status in the insert response is fetched before being returned', async () => {
+  const originalFetch = globalThis.fetch
+  const methods = []
+  globalThis.fetch = async (_url, init) => {
+    methods.push(init.method)
+    return init.method === 'POST'
+      ? new Response(JSON.stringify({ id: resource.id }))
+      : new Response(JSON.stringify({ id: resource.id, status: 'confirmed' }))
+  }
+  try {
+    const event = await insertOrUpdateManagedGoogleCalendarEvent('test-access-token', 'calendar@example.com', resource)
+    assert.equal(event.status, 'confirmed')
+    assert.deepEqual(methods, ['POST', 'GET'])
+  } finally { globalThis.fetch = originalFetch }
+})
+
 test('a conflicting event without a Trackline marker is never overwritten', async () => {
   const originalFetch = globalThis.fetch
   const methods = []
@@ -70,6 +170,7 @@ test('a conflicting event without a Trackline marker is never overwritten', asyn
       ? new Response('{}', { status: 409 })
       : new Response(JSON.stringify({
           id: resource.id,
+          status: 'confirmed',
           extendedProperties: { private: { tracklineKey: 'another-owner' } },
         }))
   }

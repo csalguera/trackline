@@ -85,6 +85,7 @@ export type GoogleCalendarInfo = {
 
 export type GoogleCalendarEventInfo = {
   id: string
+  status?: string
   etag?: string
   htmlLink?: string
   extendedProperties?: {
@@ -135,7 +136,7 @@ export function patchGoogleCalendarEvent(
   accessToken: string,
   calendarId: string,
   eventId: string,
-  resource: GoogleCalendarEventResource,
+  resource: GoogleCalendarEventResource & { status?: 'confirmed' },
   etag?: string,
 ): Promise<GoogleCalendarEventInfo> {
   return request(accessToken, `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`, {
@@ -143,6 +144,30 @@ export function patchGoogleCalendarEvent(
     body: JSON.stringify(resource),
     ...(etag ? { headers: { 'If-Match': etag } } : {}),
   })
+}
+
+async function confirmGoogleCalendarEventActive(
+  accessToken: string,
+  calendarId: string,
+  event: GoogleCalendarEventInfo,
+  requireConfirmed = false,
+  assertActive: () => void = () => {},
+): Promise<GoogleCalendarEventInfo> {
+  let verifiedEvent = event
+  if (!event.status) {
+    assertActive()
+    verifiedEvent = await getGoogleCalendarEvent(accessToken, calendarId, event.id)
+    assertActive()
+  }
+  const isActive = verifiedEvent.status === 'confirmed'
+    || (!requireConfirmed && verifiedEvent.status === 'tentative')
+
+  if (!isActive) {
+    throw new Error(requireConfirmed
+      ? 'Google Calendar did not confirm restoration of the cancelled event. Trackline did not save its link.'
+      : 'Google Calendar did not confirm that the event is active. Trackline did not save its link.')
+  }
+  return verifiedEvent
 }
 
 export async function insertOrUpdateManagedGoogleCalendarEvent(
@@ -153,7 +178,15 @@ export async function insertOrUpdateManagedGoogleCalendarEvent(
 ): Promise<GoogleCalendarEventInfo> {
   assertActive()
   try {
-    return await insertGoogleCalendarEvent(accessToken, calendarId, resource)
+    const inserted = await insertGoogleCalendarEvent(accessToken, calendarId, resource)
+    assertActive()
+    return await confirmGoogleCalendarEventActive(
+      accessToken,
+      calendarId,
+      inserted,
+      false,
+      assertActive,
+    )
   } catch (error) {
     if (!(error instanceof GoogleCalendarApiError) || error.kind !== 'conflict') throw error
     assertActive()
@@ -163,7 +196,23 @@ export async function insertOrUpdateManagedGoogleCalendarEvent(
       || existing.extendedProperties?.private?.tracklineKey !== resource.extendedProperties.private.tracklineKey) {
       throw new Error('A Google Calendar event already uses this identifier but is not managed by Trackline. It was left unchanged.')
     }
-    return patchGoogleCalendarEvent(accessToken, calendarId, resource.id, resource, existing.etag)
+    const restored = existing.status === 'cancelled'
+      ? await patchGoogleCalendarEvent(
+          accessToken,
+          calendarId,
+          resource.id,
+          { ...resource, status: 'confirmed' },
+          existing.etag,
+        )
+      : await patchGoogleCalendarEvent(accessToken, calendarId, resource.id, resource, existing.etag)
+    assertActive()
+    return confirmGoogleCalendarEventActive(
+      accessToken,
+      calendarId,
+      restored,
+      existing.status === 'cancelled',
+      assertActive,
+    )
   }
 }
 
